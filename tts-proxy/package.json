@@ -9,6 +9,6 @@
     "start": "node server.mjs"
   },
   "dependencies": {
-    "edge-tts-universal": "^1.4.0"
+    "ws": "^8.18.3"
   }
 }

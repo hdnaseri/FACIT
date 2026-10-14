@@ -1,8 +1,17 @@
 import http from "node:http";
-import { EdgeTTS } from "edge-tts-universal";
+import crypto from "node:crypto";
+import WebSocket from "ws";
+import { generateSecMsGecV2 } from "./drm-v2.mjs";
 
 const PORT = Number(process.env.PORT || 8080);
 const EDGE_TTS_OUTPUT_FORMAT = "audio-24khz-96kbitrate-mono-mp3";
+
+const BASE_URL = "speech.platform.bing.com/consumer/speech/synthesize/readaloud";
+const TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const WSS_URL = `wss://${BASE_URL}/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}`;
+const CHROMIUM_FULL_VERSION = "143.0.3650.75";
+const CHROMIUM_MAJOR_VERSION = CHROMIUM_FULL_VERSION.split(".")[0];
+const SEC_MS_GEC_VERSION = `2-${CHROMIUM_FULL_VERSION}`;
 
 const HIGH_QUALITY_TTS_VOICES = {
   "da-DK": {
@@ -19,9 +28,187 @@ const HIGH_QUALITY_TTS_VOICES = {
   },
 };
 
+function generateMuid() {
+  return crypto.randomBytes(16).toString("hex").toUpperCase();
+}
+
+function connectId() {
+  return crypto.randomUUID().replaceAll("-", "");
+}
+
+function dateToString() {
+  return new Date().toUTCString().replace("GMT", "GMT+0000 (Coordinated Universal Time)");
+}
+
+function escapeXml(str) {
+  return String(str || "").replace(/[<>&'"]/g, (c) => {
+    switch (c) {
+      case "<": return "&lt;";
+      case ">": return "&gt;";
+      case "&": return "&amp;";
+      case "'": return "&apos;";
+      case '"': return "&quot;";
+      default: return c;
+    }
+  });
+}
+
+function mkssml(text, voice, rate = "-8%", pitch = "+0Hz", volume = "+0%") {
+  return `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='${voice}'><prosody pitch='${pitch}' rate='${rate}' volume='${volume}'>${escapeXml(text)}</prosody></voice></speak>`;
+}
+
+function getHeadersAndDataFromText(message) {
+  const headerLength = message.indexOf("\r\n\r\n");
+  const headers = {};
+  if (headerLength === -1) return [headers, Buffer.alloc(0)];
+  const headerString = message.subarray(0, headerLength).toString("utf-8");
+  if (headerString) {
+    const headerLines = headerString.split("\r\n");
+    for (const line of headerLines) {
+      const [key, value] = line.split(":", 2);
+      if (key && value) {
+        headers[key] = value.trim();
+      }
+    }
+  }
+  return [headers, message.subarray(headerLength + 2)];
+}
+
+function getHeadersAndDataFromBinary(message) {
+  if (message.length < 2) return [{}, Buffer.alloc(0)];
+  const headerLength = message.readUInt16BE(0);
+  const headers = {};
+  if (headerLength + 2 > message.length) return [headers, Buffer.alloc(0)];
+  const headerString = message.subarray(2, headerLength + 2).toString("utf-8");
+  if (headerString) {
+    const headerLines = headerString.split("\r\n");
+    for (const line of headerLines) {
+      const [key, value] = line.split(":", 2);
+      if (key && value) {
+        headers[key] = value.trim();
+      }
+    }
+  }
+  return [headers, message.subarray(headerLength + 2)];
+}
+
+function synthesizeOnce(text, voice, timeoutMs = 12000) {
+  return new Promise((resolve, reject) => {
+    const secMsGec = generateSecMsGecV2();
+    const connectionId = connectId();
+    const url = `${WSS_URL}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}&ConnectionId=${connectionId}`;
+
+    const headers = {
+      "User-Agent": `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROMIUM_MAJOR_VERSION}.0.0.0 Safari/537.36 Edg/${CHROMIUM_MAJOR_VERSION}.0.0.0`,
+      "Accept-Encoding": "gzip, deflate, br, zstd",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Pragma": "no-cache",
+      "Cache-Control": "no-cache",
+      "Origin": "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
+      "Cookie": `muid=${generateMuid()};`
+    };
+
+    let ws = null;
+    let isDone = false;
+    const audioChunks = [];
+
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("TTS_TIMEOUT"));
+    }, timeoutMs);
+
+    function cleanup() {
+      if (isDone) return;
+      isDone = true;
+      clearTimeout(timer);
+      if (ws) {
+        try { ws.close(); } catch (e) {}
+      }
+    }
+
+    try {
+      ws = new WebSocket(url, { headers });
+    } catch (e) {
+      cleanup();
+      reject(e);
+      return;
+    }
+
+    ws.on("open", () => {
+      const timestamp = dateToString();
+      const configMessage = `X-Timestamp:${timestamp}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"${EDGE_TTS_OUTPUT_FORMAT}"}}}}\r\n`;
+      ws.send(configMessage);
+
+      const ssml = mkssml(text, voice);
+      const ssmlMessage = `X-RequestId:${connectionId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${timestamp}Z\r\nPath:ssml\r\n\r\n${ssml}`;
+      ws.send(ssmlMessage);
+    });
+
+    ws.on("message", (message, isBinary) => {
+      if (isBinary) {
+        if (message.length >= 2) {
+          const [h, data] = getHeadersAndDataFromBinary(message);
+          if (h["Path"] === "audio" && data && data.length > 0) {
+            audioChunks.push(data);
+          }
+        }
+      } else {
+        const [h] = getHeadersAndDataFromText(message);
+        if (h["Path"] === "turn.end") {
+          cleanup();
+          const buffer = Buffer.concat(audioChunks);
+          if (buffer.length > 0) {
+            resolve(buffer);
+          } else {
+            reject(new Error("TTS_EMPTY_AUDIO"));
+          }
+        }
+      }
+    });
+
+    ws.on("unexpected-response", (req, res) => {
+      cleanup();
+      reject(new Error(`TTS_UNEXPECTED_RESPONSE_${res.statusCode}`));
+    });
+
+    ws.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+
+    ws.on("close", () => {
+      if (!isDone) {
+        cleanup();
+        const buffer = Buffer.concat(audioChunks);
+        if (buffer.length > 0) {
+          resolve(buffer);
+        } else {
+          reject(new Error("TTS_CLOSED_WITHOUT_AUDIO"));
+        }
+      }
+    });
+  });
+}
+
+async function synthesizeWithRetry(speakText, voiceName, attempts = 2) {
+  let lastError = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await synthesizeOnce(speakText, voiceName);
+    } catch (error) {
+      lastError = error;
+      console.error(`Edge TTS attempt ${i + 1}/${attempts} failed:`, error?.message || error);
+      if (i < attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
+  }
+  throw lastError;
+}
+
 function applyCors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS, GET");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS, GET, HEAD");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader(
     "Access-Control-Expose-Headers",
@@ -31,7 +218,7 @@ function applyCors(res) {
 
 function sendJson(res, statusCode, payload) {
   applyCors(res);
-  res.writeHead(statusCode, {"Content-Type": "application/json; charset=utf-8"});
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(payload));
 }
 
@@ -76,13 +263,17 @@ async function readJsonBody(req) {
   }
 }
 
-async function handleGeneratePronunciationAudio(req, res) {
-  let body;
-  try {
-    body = await readJsonBody(req);
-  } catch (error) {
-    sendJson(res, 400, {error: true, message: "Invalid JSON body"});
-    return;
+async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
+  let body = {};
+  if (req.method === "POST") {
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, 400, { error: true, message: "Invalid JSON body" });
+      return;
+    }
+  } else {
+    body = queryParams;
   }
 
   const rawTerm = String(body.term || "").trim();
@@ -90,7 +281,7 @@ async function handleGeneratePronunciationAudio(req, res) {
   const speakText = cleanSpeakText(rawTerm, voiceConfig.languageCode);
 
   if (!speakText) {
-    sendJson(res, 400, {error: true, message: "Invalid term"});
+    sendJson(res, 400, { error: true, message: "Invalid term" });
     return;
   }
 
@@ -103,19 +294,7 @@ async function handleGeneratePronunciationAudio(req, res) {
   }
 
   try {
-    const tts = new EdgeTTS(speakText, voiceConfig.name, {
-      rate: "-8%",
-      pitch: "+0Hz",
-      volume: "+0%",
-      outputFormat: EDGE_TTS_OUTPUT_FORMAT,
-    });
-    const ttsResponse = await tts.synthesize();
-    const audioContent = ttsResponse && ttsResponse.audio;
-    if (!audioContent || typeof audioContent.arrayBuffer !== "function") {
-      throw new Error("TTS_EMPTY_AUDIO");
-    }
-
-    const audioBuffer = Buffer.from(await audioContent.arrayBuffer());
+    const audioBuffer = await synthesizeWithRetry(speakText, voiceConfig.name);
     applyCors(res);
     res.writeHead(200, {
       "Content-Type": "audio/mpeg",
@@ -130,6 +309,7 @@ async function handleGeneratePronunciationAudio(req, res) {
     sendJson(res, 500, {
       error: true,
       message: "Failed to generate pronunciation audio",
+      detail: String((error && error.message) || error).slice(0, 300),
     });
   }
 }
@@ -144,17 +324,33 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (req.method === "GET" && url.pathname === "/health") {
-    sendJson(res, 200, {ok: true, service: "facit-edge-tts-proxy"});
+  if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy" });
     return;
   }
 
-  if (req.method === "POST" && url.pathname === "/generatePronunciationAudio") {
-    await handleGeneratePronunciationAudio(req, res);
+  if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/selftest") {
+    const startedAt = Date.now();
+    try {
+      const buffer = await synthesizeWithRetry("hej", HIGH_QUALITY_TTS_VOICES["da-DK"].name);
+      sendJson(res, 200, { ok: true, bytes: buffer.length, ms: Date.now() - startedAt });
+    } catch (error) {
+      sendJson(res, 502, {
+        ok: false,
+        ms: Date.now() - startedAt,
+        detail: String((error && error.message) || error).slice(0, 300),
+      });
+    }
     return;
   }
 
-  sendJson(res, 404, {error: true, message: "Not found"});
+  if (url.pathname === "/generatePronunciationAudio") {
+    const queryParams = Object.fromEntries(url.searchParams.entries());
+    await handleGeneratePronunciationAudio(req, res, queryParams);
+    return;
+  }
+
+  sendJson(res, 404, { error: true, message: "Not found" });
 });
 
 server.listen(PORT, () => {

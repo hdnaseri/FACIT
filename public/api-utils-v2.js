@@ -21,10 +21,10 @@ window.AITrace = window.AITrace || {
 // ═══════════════════════════════════════════════════════════════════
 
 const RETRY_CONFIG = {
-    maxRetries: 2,
-    initialDelay: 1000,
-    maxDelay: 5000,
-    timeout: 60000
+    maxRetries: 3,          // 503/5xx (overload) are usually short-lived: one more retry
+    initialDelay: 2000,
+    maxDelay: 10000,
+    timeout: 150000   // پرامپت اصلی تحلیل ~۴۵ هزار توکن است؛ ۶۰ ثانیه زیر بار Google کم بود
 };
 
 const ERROR_TYPES = {
@@ -50,6 +50,7 @@ const ERROR_MESSAGES = {
 // gemini-2.5-* is legacy (retiring Oct 2026).
 const MODELS_STRONG_TO_WEAK = [
     'gemini-3.1-pro-preview',   // Flagship reasoning / complex analysis
+    'gemini-3.8-flash',         // Newest GA flash (Sep 2 2026) — same price/params as 3.7
     'gemini-3.7-flash',         // Newest GA flash (Aug 13 2026) — best flash quality
     'gemini-3.6-flash',         // Previous GA flash (Jul 21 2026)
     'gemini-3.5-flash',         // Older GA flash
@@ -62,7 +63,8 @@ const MODELS_WEAK_TO_STRONG = [
     'gemini-2.5-flash',         // Legacy flash
     'gemini-3.5-flash',         // Older GA flash
     'gemini-3.6-flash',         // Previous GA flash
-    'gemini-3.7-flash',         // Newest GA flash (Aug 13 2026) — best flash quality
+    'gemini-3.7-flash',         // Previous GA flash (Aug 13 2026)
+    'gemini-3.8-flash',         // Newest GA flash (Sep 2 2026) — best flash quality
     'gemini-2.5-pro',           // Legacy pro
     'gemini-3.1-pro-preview',   // Flagship reasoning
 ];
@@ -583,6 +585,20 @@ function markKeyFailure(keyObj, info) {
         state.consecutive429 = (state.consecutive429 || 0) + 1;
         const q = info.quotaInfo;
 
+        // 🐛 کوتای روزانه‌ی Google «به‌ازای هر پروژه و هر مدل» است (quotaId شامل PerModel).
+        // قبلاً با یک ۴۲۹ روزانه برای یک مدل، کل کلید برای همه‌ی مدل‌ها تا نیمه‌شبِ Pacific قفل می‌شد
+        // و مدل‌های دیگری که کوتای خودشان را دارند (مثلاً 3.8) هم قابل استفاده نبودند.
+        // حالا فقط همان جفتِ (کلید، مدل) قفل می‌شود.
+        if (isDailyQuota && info.model && /permodel/i.test(String(q?.quotaId || ''))) {
+            const until = (q?.retryDelaySeconds != null && Number.isFinite(q.retryDelaySeconds))
+                ? nowMs() + Math.ceil(q.retryDelaySeconds * 1000) + 500
+                : getNextPacificMidnightMs();
+            state.modelCooldowns = { ...(state.modelCooldowns || {}), [info.model]: until };
+            state.consecutiveFails = Math.max(0, (state.consecutiveFails || 1) - 1); // کلید خودش سالم است
+            persistKeyRuntimeState();
+            return;
+        }
+
         if (q?.retryDelaySeconds != null && Number.isFinite(q.retryDelaySeconds)) {
             // Google told us exactly how long to wait (google.rpc.RetryInfo) —
             // trust that verbatim rather than guessing our own backoff.
@@ -940,6 +956,8 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
             const nowTry = nowMs();
             if (st.disabledUntil && nowTry < st.disabledUntil) continue;
             if (st.cooldownUntil && nowTry < st.cooldownUntil) continue;
+            // کوتای روزانه‌ی همین مدل روی همین کلید تمام شده → کلید برای مدل‌های دیگر سالم است
+            if (st.modelCooldowns && st.modelCooldowns[model] && nowTry < st.modelCooldowns[model]) continue;
 
             const releaseLease = acquireKeyLease(keyObj);
 
@@ -948,6 +966,12 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                 const endpoint = `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent?key=${keyObj.value}`;
                 
                 let finalGenerationConfig = { ...generationConfig };
+                // طبق مستندات Google برای همه‌ی مدل‌های Gemini 3.x باید temperature/topP/topK روی مقدار پیش‌فرض بماند؛
+                // کمتر از ۱.۰ ممکن است باعث looping (تکرار بی‌پایان → تایم‌اوت) یا افت کیفیت شود. کدِ برنامه در ده‌ها جا
+                // temperature=0.2..0.7 می‌فرستد، پس اینجا برای سری ۳ حذف می‌شود (مدل‌های 2.5 دست‌نخورده می‌مانند).
+                if (/^gemini-3/i.test(model)) {
+                    for (const k of ['temperature', 'topP', 'topK', 'top_p', 'top_k']) delete finalGenerationConfig[k];
+                }
                 if (model.includes('thinking')) {
                     delete finalGenerationConfig.response_mime_type;
                     delete finalGenerationConfig.responseSchema;
@@ -1037,7 +1061,7 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                 }
                 if (info.type !== 'model_not_found') {
                     window.logApiKeyUsage?.(keyObj.id, false, { promptTokens: 0, candidatesTokens: 0, totalTokens: 0 }, { errorType: info.type, statusCode: info.statusCode });
-                    markKeyFailure(keyObj, { ...info, message: (error?.message || '').toString() });
+                    markKeyFailure(keyObj, { ...info, model, message: (error?.message || '').toString() });
                 }
                 releaseLease();
                 lastError = error;
