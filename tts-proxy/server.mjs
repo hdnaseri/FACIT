@@ -97,6 +97,17 @@ function getHeadersAndDataFromBinary(message) {
   return [headers, message.subarray(headerLength + 2)];
 }
 
+// (اختیاری) اگر چند تلاشِ اول با صدای اصلی «بدون صدا بسته شد»، تلاش‌های آخر با یک صدای جایگزین انجام می‌شود.
+// صدای واقعی استفاده‌شده در هدر X-TTS-Voice برمی‌گردد.
+// پیش‌فرض: خاموش (صدای همه‌ی واژه‌ها ثابت می‌ماند). فقط با TTS_VOICE_FALLBACK=1 روشن می‌شود.
+const TTS_VOICE_FALLBACK_ENABLED = process.env.TTS_VOICE_FALLBACK === "1";
+const TTS_PRIMARY_ATTEMPTS = Number(process.env.TTS_PRIMARY_ATTEMPTS || 3);
+const FALLBACK_VOICES = {
+  "da-DK-JeppeNeural": ["da-DK-ChristelNeural"],
+  "en-US-EmmaMultilingualNeural": ["en-US-AriaNeural"],
+  "en-GB-SoniaNeural": ["en-GB-RyanNeural"],
+};
+
 function synthesizeOnce(text, voice, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     const secMsGec = generateSecMsGecV2();
@@ -211,12 +222,17 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
 
 async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS) {
   let lastError = null;
+  const fallbacks = TTS_VOICE_FALLBACK_ENABLED ? (FALLBACK_VOICES[voiceName] || []) : [];
   for (let i = 0; i < attempts; i++) {
+    const useFallback = fallbacks.length > 0 && i >= TTS_PRIMARY_ATTEMPTS;
+    const voice = useFallback ? fallbacks[(i - TTS_PRIMARY_ATTEMPTS) % fallbacks.length] : voiceName;
     try {
-      return await synthesizeOnce(speakText, voiceName);
+      const buffer = await synthesizeOnce(speakText, voice);
+      if (useFallback) console.warn(`Edge TTS: succeeded with fallback voice ${voice} (attempt ${i + 1}/${attempts})`);
+      return { buffer, voice, usedFallback: useFallback };
     } catch (error) {
       lastError = error;
-      console.error(`Edge TTS attempt ${i + 1}/${attempts} failed:`, error?.message || error);
+      console.error(`Edge TTS attempt ${i + 1}/${attempts} failed [${voice}]:`, error?.message || error);
       if (error && error.retryable === false) break;
       if (i < attempts - 1) {
         const delay = TTS_RETRY_BASE_MS * Math.pow(2, i) + Math.floor(Math.random() * 250);
@@ -233,7 +249,7 @@ function applyCors(res) {
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "X-TTS-Provider, X-TTS-Voice, X-TTS-Language, X-TTS-Text-Rev",
+    "X-TTS-Provider, X-TTS-Voice, X-TTS-Language, X-TTS-Text-Rev, X-TTS-Fallback",
   );
 }
 
@@ -316,17 +332,18 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
   }
 
   try {
-    const audioBuffer = await synthesizeWithRetry(speakText, voiceConfig.name);
+    const result = await synthesizeWithRetry(speakText, voiceConfig.name);
     applyCors(res);
     res.writeHead(200, {
       "Content-Type": "audio/mpeg",
       "Cache-Control": "no-store",
       "X-TTS-Provider": "edge-tts",
-      "X-TTS-Voice": voiceConfig.name,
+      "X-TTS-Voice": result.voice,
       "X-TTS-Language": voiceConfig.languageCode,
       "X-TTS-Text-Rev": "2", // en/et در متن خوانده‌شده حفظ می‌شود
+      "X-TTS-Fallback": result.usedFallback ? "1" : "0",
     });
-    res.end(audioBuffer);
+    res.end(result.buffer);
   } catch (error) {
     console.error("Edge TTS pronunciation generation failed:", error);
     sendJson(res, 500, {
@@ -348,7 +365,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-art2" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-art3" });
     return;
   }
 
@@ -360,8 +377,8 @@ const server = http.createServer(async (req, res) => {
       : HIGH_QUALITY_TTS_VOICES["da-DK"].name;
     const qText = String(url.searchParams.get("text") || "hej").trim().slice(0, 40) || "hej";
     try {
-      const buffer = await synthesizeWithRetry(qText, voiceName);
-      sendJson(res, 200, { ok: true, voice: voiceName, bytes: buffer.length, ms: Date.now() - startedAt });
+      const r = await synthesizeWithRetry(qText, voiceName);
+      sendJson(res, 200, { ok: true, voice: r.voice, usedFallback: r.usedFallback, bytes: r.buffer.length, ms: Date.now() - startedAt });
     } catch (error) {
       sendJson(res, 502, {
         ok: false,
