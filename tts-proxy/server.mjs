@@ -8,7 +8,12 @@ const EDGE_TTS_OUTPUT_FORMAT = "audio-24khz-96kbitrate-mono-mp3";
 
 const BASE_URL = "speech.platform.bing.com/consumer/speech/synthesize/readaloud";
 const TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-const WSS_URL = `wss://${BASE_URL}/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}`;
+const WSS_URL = process.env.EDGE_TTS_WS_URL_OVERRIDE
+  || `wss://${BASE_URL}/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}`;
+// Microsoft گاهی (به‌صورت دسته‌ای و وابسته به صدا/زمان) اتصال را بعد از handshake و بدون ارسال صدا می‌بندد.
+// راهِ مقابله، تلاش مجدد با فاصله‌ی افزایشی است (همان کاری که edge-tts 7.4.1 می‌کند).
+const TTS_MAX_ATTEMPTS = Number(process.env.TTS_MAX_ATTEMPTS || 5);
+const TTS_RETRY_BASE_MS = Number(process.env.TTS_RETRY_BASE_MS || 700);
 const CHROMIUM_FULL_VERSION = "143.0.3650.75";
 const CHROMIUM_MAJOR_VERSION = CHROMIUM_FULL_VERSION.split(".")[0];
 const SEC_MS_GEC_VERSION = `2-${CHROMIUM_FULL_VERSION}`;
@@ -111,10 +116,17 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
     let ws = null;
     let isDone = false;
     const audioChunks = [];
+    const seenPaths = [];
+
+    const fail = (message, retryable) => {
+      const err = new Error(message);
+      err.retryable = retryable;
+      return err;
+    };
 
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error("TTS_TIMEOUT"));
+      reject(fail("TTS_TIMEOUT", true));
     }, timeoutMs);
 
     function cleanup() {
@@ -130,6 +142,7 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
       ws = new WebSocket(url, { headers });
     } catch (e) {
       cleanup();
+      e.retryable = true;
       reject(e);
       return;
     }
@@ -154,13 +167,15 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
         }
       } else {
         const [h] = getHeadersAndDataFromText(message);
+        if (h["Path"]) seenPaths.push(h["Path"]);
         if (h["Path"] === "turn.end") {
           cleanup();
           const buffer = Buffer.concat(audioChunks);
           if (buffer.length > 0) {
             resolve(buffer);
           } else {
-            reject(new Error("TTS_EMPTY_AUDIO"));
+            // سرور عادی تمام کرد ولی صدایی نداشت (مثلاً متنی که صدا نمی‌تواند بخواند): تلاش مجدد بی‌فایده است
+            reject(fail("TTS_EMPTY_AUDIO", false));
           }
         }
       }
@@ -168,29 +183,33 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
 
     ws.on("unexpected-response", (req, res) => {
       cleanup();
-      reject(new Error(`TTS_UNEXPECTED_RESPONSE_${res.statusCode}`));
+      const code = res.statusCode;
+      reject(fail(`TTS_UNEXPECTED_RESPONSE_${code}`, code === 403 || code === 429 || code >= 500));
     });
 
     ws.on("error", (err) => {
       cleanup();
+      err.retryable = true;
       reject(err);
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code) => {
       if (!isDone) {
         cleanup();
         const buffer = Buffer.concat(audioChunks);
         if (buffer.length > 0) {
-          resolve(buffer);
+          // صدا ناقص رسیده (سرور وسط کار قطع کرده)؛ خروجی ناقص را به مرورگر نمی‌دهیم
+          reject(fail(`TTS_INCOMPLETE_AUDIO code=${code}`, true));
         } else {
-          reject(new Error("TTS_CLOSED_WITHOUT_AUDIO"));
+          // handshake موفق بود ولی سرور بدون هیچ صدایی بست (قطع‌های گذرای Microsoft)
+          reject(fail(`TTS_CLOSED_WITHOUT_AUDIO code=${code} seen=${seenPaths.join(",") || "none"}`, true));
         }
       }
     });
   });
 }
 
-async function synthesizeWithRetry(speakText, voiceName, attempts = 2) {
+async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS) {
   let lastError = null;
   for (let i = 0; i < attempts; i++) {
     try {
@@ -198,8 +217,10 @@ async function synthesizeWithRetry(speakText, voiceName, attempts = 2) {
     } catch (error) {
       lastError = error;
       console.error(`Edge TTS attempt ${i + 1}/${attempts} failed:`, error?.message || error);
+      if (error && error.retryable === false) break;
       if (i < attempts - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        const delay = TTS_RETRY_BASE_MS * Math.pow(2, i) + Math.floor(Math.random() * 250);
+        await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
   }
@@ -325,18 +346,24 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-retry-v2" });
     return;
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/selftest") {
     const startedAt = Date.now();
+    const qVoice = String(url.searchParams.get("voice") || "").trim();
+    const voiceName = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$/.test(qVoice)
+      ? qVoice
+      : HIGH_QUALITY_TTS_VOICES["da-DK"].name;
+    const qText = String(url.searchParams.get("text") || "hej").trim().slice(0, 40) || "hej";
     try {
-      const buffer = await synthesizeWithRetry("hej", HIGH_QUALITY_TTS_VOICES["da-DK"].name);
-      sendJson(res, 200, { ok: true, bytes: buffer.length, ms: Date.now() - startedAt });
+      const buffer = await synthesizeWithRetry(qText, voiceName);
+      sendJson(res, 200, { ok: true, voice: voiceName, bytes: buffer.length, ms: Date.now() - startedAt });
     } catch (error) {
       sendJson(res, 502, {
         ok: false,
+        voice: voiceName,
         ms: Date.now() - startedAt,
         detail: String((error && error.message) || error).slice(0, 300),
       });
