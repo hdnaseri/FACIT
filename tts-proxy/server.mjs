@@ -233,7 +233,7 @@ function applyCors(res) {
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "X-TTS-Provider, X-TTS-Voice, X-TTS-Language",
+    "X-TTS-Provider, X-TTS-Voice, X-TTS-Language, X-TTS-Text-Rev",
   );
 }
 
@@ -324,6 +324,7 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
       "X-TTS-Provider": "edge-tts",
       "X-TTS-Voice": voiceConfig.name,
       "X-TTS-Language": voiceConfig.languageCode,
+      "X-TTS-Text-Rev": "2", // en/et در متن خوانده‌شده حفظ می‌شود
     });
     res.end(audioBuffer);
   } catch (error) {
@@ -347,7 +348,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-retry-v2-48k-keep-articles" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-art2" });
     return;
   }
 
