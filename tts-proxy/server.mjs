@@ -258,7 +258,8 @@ function cleanSpeakText(text, languageCode) {
   if (!out) return "";
 
   if (languageCode === "da-DK" || languageCode.startsWith("da")) {
-    out = out.replace(/^(at|en|et)\s+/i, "").trim();
+    // فقط نشانه‌ی مصدر («at») حذف می‌شود؛ آرتیکل اسم‌ها («en» / «et») باید در تلفظ بماند.
+    out = out.replace(/^at\s+/i, "").trim();
   } else if (
     languageCode === "en-US" ||
     languageCode === "en-GB" ||
@@ -346,7 +347,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-retry-v2-48k" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-retry-v2-48k-keep-articles" });
     return;
   }
 
