@@ -4,7 +4,7 @@ import WebSocket from "ws";
 import { generateSecMsGecV2 } from "./drm-v2.mjs";
 
 const PORT = Number(process.env.PORT || 8080);
-const EDGE_TTS_OUTPUT_FORMAT = "audio-24khz-96kbitrate-mono-mp3";
+const EDGE_TTS_OUTPUT_FORMAT = process.env.EDGE_TTS_OUTPUT_FORMAT || "audio-24khz-48kbitrate-mono-mp3";
 
 const BASE_URL = "speech.platform.bing.com/consumer/speech/synthesize/readaloud";
 const TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -346,7 +346,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-retry-v2" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-retry-v2-48k" });
     return;
   }
 
