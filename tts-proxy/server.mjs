@@ -220,7 +220,41 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
   });
 }
 
+// 🚦 محدودکننده‌ی هم‌زمانی: درخواست‌های هم‌زمانِ زیاد به Microsoft باعث قطع‌شدن‌های «بدون صدا» می‌شود.
+// حداکثر TTS_CONCURRENCY درخواست هم‌زمان (پیش‌فرض ۲) با فاصله‌ی حداقلیِ TTS_MIN_GAP_MS (پیش‌فرض ۲۵۰ میلی‌ثانیه)؛ بقیه در صف می‌مانند.
+const TTS_CONCURRENCY = Math.max(1, Number(process.env.TTS_CONCURRENCY || 2));
+const TTS_MIN_GAP_MS = Number(process.env.TTS_MIN_GAP_MS || 250);
+let ttsActive = 0;
+let ttsLastStartAt = 0;
+const ttsWaiters = [];
+function acquireTtsSlot() {
+  return new Promise((resolve) => {
+    const tryStart = () => {
+      if (ttsActive >= TTS_CONCURRENCY) { ttsWaiters.push(tryStart); return; }
+      const wait = Math.max(0, ttsLastStartAt + TTS_MIN_GAP_MS - Date.now());
+      ttsActive++;
+      ttsLastStartAt = Date.now() + wait;
+      setTimeout(resolve, wait);
+    };
+    tryStart();
+  });
+}
+function releaseTtsSlot() {
+  ttsActive = Math.max(0, ttsActive - 1);
+  const next = ttsWaiters.shift();
+  if (next) next();
+}
+
 async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS) {
+  await acquireTtsSlot();
+  try {
+    return await synthesizeWithRetryInner(speakText, voiceName, attempts);
+  } finally {
+    releaseTtsSlot();
+  }
+}
+
+async function synthesizeWithRetryInner(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS) {
   let lastError = null;
   const fallbacks = TTS_VOICE_FALLBACK_ENABLED ? (FALLBACK_VOICES[voiceName] || []) : [];
   for (let i = 0; i < attempts; i++) {
@@ -229,11 +263,12 @@ async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTE
     try {
       const buffer = await synthesizeOnce(speakText, voice);
       if (useFallback) console.warn(`Edge TTS: succeeded with fallback voice ${voice} (attempt ${i + 1}/${attempts})`);
-      console.log(`Edge TTS OK attempt=${i + 1}/${attempts} bytes=${buffer.length} [${voice}] "${String(speakText).slice(0, 60)}"`);
+      console.log(`✅ "${String(speakText).slice(0, 60)}" ${buffer.length}B${i > 0 ? ` (بعد از ${i} تلاش ناموفق)` : ""}`);
       return { buffer, voice, usedFallback: useFallback };
     } catch (error) {
       lastError = error;
-      console.error(`Edge TTS attempt ${i + 1}/${attempts} failed [${voice}] "${String(speakText).slice(0, 60)}":`, error?.message || error);
+      // تلاش‌های میانی ساکت‌اند؛ فقط نتیجه‌ی نهایی لاگ می‌شود (برای دیدن ریز تلاش‌ها: TTS_LOG_ATTEMPTS=1)
+      if (process.env.TTS_LOG_ATTEMPTS === "1") console.warn(`  تلاش ${i + 1}/${attempts} ناموفق "${String(speakText).slice(0, 60)}": ${error?.message || error}`);
       if (error && error.retryable === false) break;
       if (i < attempts - 1) {
         const delay = TTS_RETRY_BASE_MS * Math.pow(2, i) + Math.floor(Math.random() * 250);
@@ -346,7 +381,7 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
     });
     res.end(result.buffer);
   } catch (error) {
-    console.error("Edge TTS pronunciation generation failed:", error);
+    console.error(`❌ "${speakText}" بعد از ${TTS_MAX_ATTEMPTS} تلاش ساخته نشد: ${String((error && error.message) || error).slice(0, 120)}`);
     sendJson(res, 500, {
       error: true,
       message: "Failed to generate pronunciation audio",
@@ -366,7 +401,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-12-log1" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-12-queue2" });
     return;
   }
 
