@@ -229,10 +229,11 @@ async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTE
     try {
       const buffer = await synthesizeOnce(speakText, voice);
       if (useFallback) console.warn(`Edge TTS: succeeded with fallback voice ${voice} (attempt ${i + 1}/${attempts})`);
+      console.log(`Edge TTS OK attempt=${i + 1}/${attempts} bytes=${buffer.length} [${voice}] "${String(speakText).slice(0, 60)}"`);
       return { buffer, voice, usedFallback: useFallback };
     } catch (error) {
       lastError = error;
-      console.error(`Edge TTS attempt ${i + 1}/${attempts} failed [${voice}]:`, error?.message || error);
+      console.error(`Edge TTS attempt ${i + 1}/${attempts} failed [${voice}] "${String(speakText).slice(0, 60)}":`, error?.message || error);
       if (error && error.retryable === false) break;
       if (i < attempts - 1) {
         const delay = TTS_RETRY_BASE_MS * Math.pow(2, i) + Math.floor(Math.random() * 250);
@@ -365,7 +366,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-11-art3" });
+    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-12-log1" });
     return;
   }
 
