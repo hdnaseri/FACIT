@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.6"></script>
+    <script src="api-utils-v2.js?v=15.0.7"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3639,7 +3639,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.6';
+        const APP_VERSION = '15.0.7';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -57830,68 +57830,41 @@ Return ONLY the word/phrase itself. Nothing else.`;
                 Promise.resolve(promise).catch(() => null),
                 new Promise((resolve) => setTimeout(() => resolve(null), ms))
             ]);
-            const forceBtn = document.getElementById('force-update-app-btn');
             try {
-                updateAppBtn.disabled = true;
-                if (forceBtn) {
-                    forceBtn.disabled = true;
-                    forceBtn.textContent = 'در حال بروزرسانی...';
-                }
-            } catch (_) {}
-
-            try {
-                // 1. حذف کش‌های قدیمی اپ با حفظ کش دائمی فایل‌های صوتی تلفظ (با تایم‌اوت تا هرگز قفل نشود)
+                // 1. حذف کش‌های اپ (با حفظ کش دائمی فایل‌های صوتی تلفظ)
                 if ('caches' in window) {
                     await withTimeout((async () => {
                         const cacheNames = await caches.keys();
                         const cachesToDelete = cacheNames.filter(name => !String(name || '').startsWith('facit-pronunciation-audio-'));
-                        console.log('🗑️ Deleting app caches (preserving pronunciation audio):', cachesToDelete);
+                        console.log('🗑️ Deleting app caches:', cachesToDelete);
                         await Promise.all(cachesToDelete.map(name => caches.delete(name)));
                         console.log('✅ App caches deleted');
-                    })(), 2500);
+                    })(), 1500);
                 }
 
-                // 2. بررسی و فعال‌سازی Service Worker جدید با تایم‌اوت سخت (تا هرگز روی update() گیر نکند)
+                // 2. لغو ثبت Service Worker قدیمی تا نسخه جدید قطعی و مستقیم از سرور گرفته شود
                 if ('serviceWorker' in navigator) {
                     await withTimeout((async () => {
                         const registrations = await navigator.serviceWorker.getRegistrations();
-                        let triggeredSkipWaiting = false;
-                        for (const registration of registrations) {
-                            await withTimeout(registration.update(), 2000);
-                            if (registration.installing) {
-                                await new Promise((resolve) => {
-                                    const inst = registration.installing;
-                                    if (!inst) { resolve(); return; }
-                                    const done = () => resolve();
-                                    inst.addEventListener('statechange', () => {
-                                        if (inst.state === 'installed' || inst.state === 'activated' || inst.state === 'redundant') done();
-                                    });
-                                    setTimeout(done, 2000);
-                                });
-                            }
+                        for (let registration of registrations) {
                             if (registration.waiting) {
-                                triggeredSkipWaiting = true;
                                 registration.waiting.postMessage({ type: 'SKIP_WAITING' });
                             }
+                            await registration.unregister();
+                            console.log('✅ Service Worker unregistered');
                         }
-                        if (triggeredSkipWaiting) {
-                            await new Promise((resolve) => {
-                                let settled = false;
-                                const done = () => { if (!settled) { settled = true; resolve(); } };
-                                navigator.serviceWorker.addEventListener('controllerchange', done, { once: true });
-                                setTimeout(done, 1200);
-                            });
-                        }
-                    })(), 4000);
+                    })(), 1500);
                 }
 
-                // 3. پاک کردن localStorage مربوط به کش API
+                // 3. پاک کردن localStorage مربوط به کش API و چک آپدیت SW
                 localStorage.removeItem('cachedGeminiKeys');
                 localStorage.removeItem('facit_gemini_key_runtime_state_v1');
                 localStorage.removeItem('facit_gemini_key_selector_meta_v1');
                 localStorage.removeItem('facit_gemini_model_runtime_state_v1');
                 localStorage.removeItem('facit_gemini_model_runtime_state_v2');
                 localStorage.removeItem('facit_auto_update_breaker_v1');
+                localStorage.removeItem('facit_sw_last_update_check');
+                localStorage.removeItem('facit_sw_last_reload_at');
                 try {
                     const langCode = typeof getLanguageCode === 'function' ? getLanguageCode(learningLanguage) : 'da';
                     localStorage.removeItem('cachedNeedsUpdateCount_' + langCode);
@@ -57900,11 +57873,11 @@ Return ONLY the word/phrase itself. Nothing else.`;
                     }
                 } catch (e) {}
 
-                // 4. بارگذاری مجدد قطعی صفحه
-                window.location.reload();
+                // 4. بارگذاری مجدد قطعی صفحه از سرور
+                window.location.reload(true);
             } catch (error) {
                 console.error('❌ Update error:', error);
-                window.location.reload();
+                window.location.reload(true);
             }
         });
 
