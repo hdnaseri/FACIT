@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.11"></script>
+    <script src="api-utils-v2.js?v=15.0.12"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.11';
+        const APP_VERSION = '15.0.12';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -9569,7 +9569,9 @@ let __lastKnownWordUpdateDerivedResult = null;
                 }
                 return true;
             });
-            return candidates;
+            return typeof __dedupeFlashcardCardsByCanonicalTerm === 'function'
+                ? __dedupeFlashcardCardsByCanonicalTerm(candidates, 'target')
+                : candidates;
         }
         function getSortedQuickReviewCandidates(candidates, statsMap) {
             const meta = (Array.isArray(candidates) ? candidates : []).map((word) => {
@@ -41687,6 +41689,140 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 
 			return cards;
 		}
+		// 🔗 کلیدِ یکتایِ واژگانی برای شمارشِ یک‌باره و یادگیریِ یکپارچه‌ی مشتق‌های مشترک بین چند مدال
+		function __canonicalVocabTermKey(rawTerm) {
+			try {
+				const s = normalizeText(String(rawTerm || '').trim());
+				if (!s) return '';
+				const bare = stripDanishArticles(s);
+				return bare || s;
+			} catch (e) {
+				return String(rawTerm || '').trim().toLowerCase();
+			}
+		}
+
+		function __getFlashcardCanonicalTermKey(card) {
+			if (!card || typeof card !== 'object') return '';
+			const raw = card.isDerivedCard
+				? (card.derivedDisplayTerm || card.originalTerm || card.derivedTerm || '')
+				: (card.originalTerm || card.aiData?.baseForm || card.aiData?.analysisOf || '');
+			return __canonicalVocabTermKey(raw);
+		}
+
+		// حذفِ تکرارِ کارت‌های هم‌واژه در صفِ مرور و بادج:
+		// ۱) اگر واژه‌ای هم مدالِ مستقل (ریشه) دارد و هم به‌عنوانِ مشتق در مدالِ دیگری آمده، همیشه کارتِ اصلی (ریشه) اولویت دارد.
+		// ۲) اگر یک مشتقِ مشترک در دو مدال وجود دارد، فقط یک کارت وارد صف می‌شود (کارت با سابقه‌ی مرور بیشتر اولویت دارد).
+		function __dedupeFlashcardCardsByCanonicalTerm(cards, mode = 'target') {
+			if (!Array.isArray(cards) || cards.length <= 1) return Array.isArray(cards) ? cards : [];
+			const fieldNames = typeof getFlashcardModeSrsFieldNames === 'function' ? getFlashcardModeSrsFieldNames(mode) : { repetitions: 'repetitions', interval: 'interval' };
+			const scoreCard = (c) => {
+				const rootBonus = c?.isDerivedCard ? 0 : 1000000;
+				const reps = Number(c?.[fieldNames.repetitions]) || 0;
+				const ivl = Number(c?.[fieldNames.interval]) || 0;
+				return rootBonus + reps * 1000 + ivl;
+			};
+			const bestIndexByKey = new Map();
+			const out = [];
+			for (const c of cards) {
+				if (!c) continue;
+				const key = __getFlashcardCanonicalTermKey(c);
+				if (!key) { out.push(c); continue; }
+				if (!bestIndexByKey.has(key)) {
+					bestIndexByKey.set(key, out.length);
+					out.push(c);
+				} else {
+					const prevIdx = bestIndexByKey.get(key);
+					if (scoreCard(c) > scoreCard(out[prevIdx])) {
+						out[prevIdx] = c;
+					}
+				}
+			}
+			return out;
+		}
+
+		// 🔄 همگام‌سازی یکپارچه‌ی SRS بین مدال‌های مشترک:
+		// هرگاه کاربر یک واژه (چه ریشه، چه مشتقِ مشترک) را مرور می‌کند، وضعیتِ SRS همان واژه در تمام مدال‌های دیگرِ
+		// بانکِ کاربر که همان واژه را (به‌عنوان مشتق یا ریشه) دارند نیز هم‌زمان آپدیت می‌شود تا کاربر یک مشتقِ مشترک
+		// را دوبار یاد نگیرد/مرور نکند.
+		function __mirrorUnifiedTermReviewState(reviewedTerm, mode, nextState, nowIso, sourceWordId, sourceDerivedKey = null) {
+			try {
+				if (!currentUser || !Array.isArray(localWordsCache) || !nextState) return 0;
+				const canonKey = __canonicalVocabTermKey(reviewedTerm);
+				if (!canonKey) return 0;
+				const fieldNames = getFlashcardModeSrsFieldNames(mode);
+				let mirroredCount = 0;
+
+				for (let i = 0; i < localWordsCache.length; i++) {
+					const w = localWordsCache[i];
+					if (!w || !w.id || w._deleted) continue;
+					const wId = String(w.id).trim();
+
+					// حالت ۱: مدالِ دیگری که خودِ ریشه‌اش دقیقاً همان واژه‌ی مرور‌شده است (وقتی کاربر از طریقِ کارتِ مشتق مرورش کرده)
+					if (wId !== String(sourceWordId || '').trim() && __canonicalVocabTermKey(w.originalTerm) === canonKey) {
+						const rootUpdate = {
+							[fieldNames.interval]: nextState.interval,
+							[fieldNames.easeFactor]: nextState.easeFactor,
+							[fieldNames.repetitions]: nextState.repetitions,
+							[fieldNames.nextReview]: nextState.nextReview,
+							[fieldNames.lastReviewed]: nextState.lastReviewed,
+							[fieldNames.status]: nextState.status
+						};
+						if (mode === 'target' && nextState.status === 'mastered' && !w.masteredAt) {
+							rootUpdate.masteredAt = nowIso;
+						}
+						localWordsCache[i] = { ...w, ...rootUpdate };
+						const wRef = doc(db, 'users', currentUser.uid, getWordsCollectionName(), wId);
+						updateDoc(wRef, { ...rootUpdate, updatedAt: serverTimestamp() }).catch(() => {});
+						mirroredCount++;
+					}
+
+					// حالت ۲: مشتق‌های هم‌واژه داخلِ مدال‌های دیگر (یا داخلِ همین مدال با کلیدِ مشتق متفاوت)
+					const entries = collectDerivedFlashcardEntries(w);
+					if (!entries || !entries.length) continue;
+					let derivedMapDirty = false;
+					let nextDerivedMap = null;
+					const firestoreUpdates = {};
+
+					for (const entry of entries) {
+						const entryCanon = __canonicalVocabTermKey(entry.term || entry.fullTerm || entry.speakTerm);
+						if (entryCanon !== canonKey) continue;
+						const dKey = buildDerivedFlashcardSkipKey(entry);
+						if (!dKey) continue;
+						if (wId === String(sourceWordId || '').trim() && sourceDerivedKey && dKey === sourceDerivedKey) continue;
+
+						const curMap = nextDerivedMap || getDerivedSrsMap(localWordsCache[i]);
+						const prevRec = getDerivedSrsRecord(localWordsCache[i], entry, entry.sourceType);
+						const nextRec = {
+							...prevRec,
+							[fieldNames.interval]: nextState.interval,
+							[fieldNames.easeFactor]: nextState.easeFactor,
+							[fieldNames.repetitions]: nextState.repetitions,
+							[fieldNames.nextReview]: nextState.nextReview,
+							[fieldNames.lastReviewed]: nextState.lastReviewed,
+							[fieldNames.status]: nextState.status
+						};
+						nextDerivedMap = { ...curMap, [dKey]: nextRec };
+						firestoreUpdates[`derivedSrs.${dKey}`] = nextRec;
+						derivedMapDirty = true;
+					}
+
+					if (derivedMapDirty && nextDerivedMap) {
+						localWordsCache[i] = { ...localWordsCache[i], derivedSrs: nextDerivedMap };
+						const wRef = doc(db, 'users', currentUser.uid, getWordsCollectionName(), wId);
+						updateDoc(wRef, { ...firestoreUpdates, updatedAt: serverTimestamp() }).catch(() => {});
+						mirroredCount++;
+					}
+				}
+
+				if (mirroredCount > 0) {
+					try { scheduleSaveLocalCache(); } catch (e) {}
+				}
+				return mirroredCount;
+			} catch (e) {
+				return 0;
+			}
+		}
+
 		async function persistDerivedFlashcardReviewState(card, mode, nextState, nowIso) {
 			try {
 				const wordId = String(card?.id || card?.linkedWordId || '').trim();
@@ -41732,6 +41868,16 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 					updatedAt: serverTimestamp(),
 					...buildFlashcardSkipResetPayloadForCard(card, nowIso)
 				}).catch(err => { try { console.error('persistDerivedFlashcardReviewState sync error', err); } catch (e) {} });
+
+				// همگام‌سازی یکپارچه: اگر همین مشتق در مدال دیگری هم هست (یا مدال مستقل دارد)، SRS آن هم یکسان شود
+				__mirrorUnifiedTermReviewState(
+					card?.derivedDisplayTerm || card?.originalTerm || card?.derivedTerm || '',
+					mode,
+					nextState,
+					nowIso,
+					wordId,
+					derivedKey
+				);
 				return true;
 			} catch (e) {
 				return false;
@@ -42563,17 +42709,12 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 }
                 if (selectedCategory === '__root_words__' && (activeMode === 'target' || activeMode === 'farsi' || activeMode === 'example')) {
                     const words = getFilteredWordsForReviewBadge({ selectedCategory, requireOriginalTerm: true, treatSpecialCategoryAsAll: true });
-                    const dueCount = words.reduce((sum, word) => {
-                        // BUGFIX: اینجا فقط findRootCategorySearchedFlashcardEntry (کارتِ
-                        // تک‌موردیِ فرمِ جستجوشده‌ی خودکار) لحاظ می‌شد، نه عبارت‌های
-                        // دستیِ اضافه‌شده به «واژگان جستجوشده» (collectManualDerivedPhraseEntries)
-                        // — درحالی‌که خودِ صفِ مرور (updateReviewQueue) هر دو را با هم
-                        // می‌سازد. نتیجه: بادجِ ناوبری کمتر از تعدادِ واقعیِ کارت‌های
-                        // قابل‌مرور نشان داده می‌شد و با افزودنِ یک عبارتِ دستیِ جدید
-                        // اصلاً تکان نمی‌خورد.
+                    const dueCards = [];
+                    words.forEach((word) => {
                         const extraDerivedEntries = dedupeRootCategoryExtraEntries([...findRootCategorySearchedFlashcardEntries(word), ...collectManualDerivedPhraseEntries(word)].filter(Boolean));
-                        return sum + buildDueFlashcardCardsForWord(word, activeMode, now, { includeDerived: false, extraDerivedEntries }).length;
-                    }, 0);
+                        dueCards.push(...buildDueFlashcardCardsForWord(word, activeMode, now, { includeDerived: false, extraDerivedEntries }));
+                    });
+                    const dueCount = __dedupeFlashcardCardsByCanonicalTerm(dueCards, activeMode).length;
                     if (__reviewBadgeDbg()) console.log('[ReviewBadge] -> root_words branch, matchedWords=', words.length, 'dueCount=', dueCount);
                     reviewCountBadge.textContent = dueCount;
                     reviewCountBadge.classList.toggle('hidden', dueCount === 0);
@@ -42581,7 +42722,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 }
                 if ((activeMode === 'target' || activeMode === 'farsi' || activeMode === 'example') && !selectedCategory.startsWith('__')) {
                     const words = getFilteredWordsForReviewBadge({ selectedCategory, requireOriginalTerm: true });
-                    const dueCount = words.reduce((sum, word) => sum + buildDueFlashcardCardsForWord(word, activeMode, now, { selectedCategory }).length, 0);
+                    const dueCards = [];
+                    words.forEach((word) => {
+                        dueCards.push(...buildDueFlashcardCardsForWord(word, activeMode, now, { selectedCategory }));
+                    });
+                    const dueCount = __dedupeFlashcardCardsByCanonicalTerm(dueCards, activeMode).length;
                     if (__reviewBadgeDbg()) console.log('[ReviewBadge] -> normal category branch, selectedCategory=', selectedCategory, 'matchedWords=', words.length, 'dueCount=', dueCount);
                     reviewCountBadge.textContent = dueCount;
                     reviewCountBadge.classList.toggle('hidden', dueCount === 0);
@@ -44502,6 +44647,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 }));
             });
 
+            // 0. Unified deduplication: shared/duplicate derivatives appear ONLY ONCE in the review queue
+            expandedQueue = __dedupeFlashcardCardsByCanonicalTerm(expandedQueue, flashcardDisplayMode);
+
             // 1. Shuffle EVERYTHING first to mix roots and derived words and prevent predictable sequences
             shuffleArray(expandedQueue);
 
@@ -45382,6 +45530,16 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 
             // نوشتن در دیتابیس در پس‌زمینه انجام می‌شود تا کاربر منتظر پاسخ سرور نماند
             updateDoc(cardRef, updatePayload).catch(err => { try { console.error('processReview sync error', err); } catch (e) {} });
+
+            // همگام‌سازی یکپارچه‌ی SRS: اگر همین واژه به‌عنوان مشتق در مدال دیگری هم وجود دارد، وضعیتش هماهنگ شود
+            __mirrorUnifiedTermReviewState(card.originalTerm, 'target', {
+                interval: newInterval,
+                easeFactor: newEaseFactor,
+                repetitions: newRepetitions,
+                nextReview: nextReviewDate.toISOString(),
+                lastReviewed: nowIso,
+                status
+            }, nowIso, card.id);
         }
 
         async function processReverseReview(card, difficulty) {
@@ -45487,6 +45645,15 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			try { scheduleSaveLocalCache(); } catch (e) {}
 
             updateDoc(cardRef, reverseUpdatePayload).catch(err => { try { console.error('processReverseReview sync error', err); } catch (e) {} });
+
+            __mirrorUnifiedTermReviewState(card.originalTerm, 'farsi', {
+                interval: newInterval,
+                easeFactor: newEaseFactor,
+                repetitions: newRepetitions,
+                nextReview: nextReviewDate.toISOString(),
+                lastReviewed: nowIso,
+                status
+            }, nowIso, card.id);
         }
 
         async function processExampleReview(card, difficulty) {
@@ -45578,6 +45745,14 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 }, card, nowIso);
             }
 			try { scheduleSaveLocalCache(); } catch (e) {}
+            __mirrorUnifiedTermReviewState(card.originalTerm, 'example', {
+                interval: newInterval,
+                easeFactor: newEaseFactor,
+                repetitions: newRepetitions,
+                nextReview: nextReviewDate.toISOString(),
+                lastReviewed: nowIso,
+                status
+            }, nowIso, card.id);
 
             updateDoc(cardRef, exampleUpdatePayload).catch(err => { try { console.error('processExampleReview sync error', err); } catch (e) {} });
         }
@@ -48457,7 +48632,20 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 
             let derivedCount = 0;
             if (Array.isArray(words)) {
-                for (const w of words) derivedCount += countDerivedTermsForDeck(w);
+                // شمارش یک‌باره: ابتدا همه‌ی ریشه‌ها ثبت می‌شوند، سپس هر مشتقِ یکتا فقط یک‌بار شمارش می‌شود
+                const seenTerms = new Set();
+                for (const w of words) {
+                    const rk = __canonicalVocabTermKey(w?.originalTerm);
+                    if (rk) seenTerms.add(rk);
+                }
+                for (const w of words) {
+                    for (const entry of collectDerivedFlashcardEntries(w)) {
+                        const dk = __canonicalVocabTermKey(entry?.term || entry?.fullTerm || entry?.speakTerm);
+                        if (!dk || seenTerms.has(dk)) continue;
+                        seenTerms.add(dk);
+                        derivedCount++;
+                    }
+                }
                 wordCountBadge.textContent = words.length + derivedCount;
             } else {
                 wordCountBadge.textContent = 0;
@@ -57473,14 +57661,21 @@ Return ONLY the word/phrase itself. Nothing else.`;
 					return d2;
 				};
 
+				// شمارش یک‌باره‌ی مشتق‌های مشترک در نمودار رشد (هم‌تراز با شمارشِ صفحه بانک)
+				const seenGrowthTerms = new Set();
 				for (const w of sourceWords) {
-					// Count this main word PLUS its derived forms (nouns/adjectives/verb
-					// usages/phrasal-verb table entries), the same way the Bank page's
-					// total counter does (updateDeckWordCountBadge / countDerivedTermsForDeck),
-					// so "کل واژگان" here always matches the number shown on the Bank page
-					// instead of only counting main word documents.
-					const derivedEntries = collectDerivedFlashcardEntries(w);
-					const formCount = 1 + derivedEntries.length;
+					const rk = __canonicalVocabTermKey(w?.originalTerm);
+					if (rk) seenGrowthTerms.add(rk);
+				}
+				for (const w of sourceWords) {
+					const uniqueDerivedEntries = [];
+					for (const entry of collectDerivedFlashcardEntries(w)) {
+						const dk = __canonicalVocabTermKey(entry?.term || entry?.fullTerm || entry?.speakTerm);
+						if (!dk || seenGrowthTerms.has(dk)) continue;
+						seenGrowthTerms.add(dk);
+						uniqueDerivedEntries.push(entry);
+					}
+					const formCount = 1 + uniqueDerivedEntries.length;
 
 					const created = getCreatedAtDate(w.createdAt);
 					if (created) {
@@ -57488,12 +57683,6 @@ Return ONLY the word/phrase itself. Nothing else.`;
 						addCount(dayMapTotal, dayTs, 't', formCount);
 					}
 
-					// Mastery is tracked per item, not per word: the main word has its own
-					// status (word.status), and each derived form has its own independent
-					// SRS record (word.derivedSrs[key].status) — you can master the main
-					// word while a specific derived form is still "learning", or the other
-					// way around. Weigh each one on its own status and own mastered date
-					// instead of applying the main word's status to the whole bundle.
 					if (normalizeWordStatus(w.status) === 'mastered') {
 						const mastered = getMasteredDate(w, w.createdAt);
 						if (mastered) {
@@ -57501,7 +57690,7 @@ Return ONLY the word/phrase itself. Nothing else.`;
 							addCount(dayMapMastered, mDayTs, 'm', 1);
 						}
 					}
-					for (const entry of derivedEntries) {
+					for (const entry of uniqueDerivedEntries) {
 						const record = getDerivedSrsRecord(w, entry, entry.sourceType);
 						if (normalizeWordStatus(record.status) !== 'mastered') continue;
 						const mastered = getMasteredDate(record, w.createdAt);
@@ -57696,15 +57885,24 @@ Return ONLY the word/phrase itself. Nothing else.`;
                 let chartData, statusChartLabels, chartColors;
 
                 if (chartType === 'cefr') {
-                    // Derived forms (nouns/adjectives/verb usages/etc.) don't carry their
-                    // own CEFR level — only the root word does — so every derived form is
-                    // bucketed under its root's level. Combined with counting 1 per
-                    // derived form (like the total-vocabulary count elsewhere), this makes
-                    // the CEFR distribution match the Bank page's main+derived total too.
+                    // Derived forms don't carry their own CEFR level — bucket each unique derived
+                    // form ONCE under its root's level (pre-seeded with all root canonical keys)
+                    // so CEFR distribution matches the deduplicated Bank total.
+                    const seenCefrTerms = new Set();
+                    for (const w of sourceWords) {
+                        const rk = __canonicalVocabTermKey(w?.originalTerm);
+                        if (rk) seenCefrTerms.add(rk);
+                    }
                     const cefrMasteryCounts = sourceWords.reduce((acc, word) => {
                         const level = (word.aiData?.cefrLevel || 'N/A').toUpperCase();
-                        const derivedCount = collectDerivedFlashcardEntries(word).length;
-                        acc[level] = (acc[level] || 0) + 1 + derivedCount;
+                        let uniqueDerivedCount = 0;
+                        for (const entry of collectDerivedFlashcardEntries(word)) {
+                            const dk = __canonicalVocabTermKey(entry?.term || entry?.fullTerm || entry?.speakTerm);
+                            if (!dk || seenCefrTerms.has(dk)) continue;
+                            seenCefrTerms.add(dk);
+                            uniqueDerivedCount++;
+                        }
+                        acc[level] = (acc[level] || 0) + 1 + uniqueDerivedCount;
                         return acc;
                     }, {});
 
@@ -57713,15 +57911,17 @@ Return ONLY the word/phrase itself. Nothing else.`;
                     const cefrColorMap = { 'A1': '#3b82f6', 'A2': '#34d399', 'B1': '#fbbf24', 'B2': '#f97316', 'C1': '#ef4444', 'C2': '#a855f7', 'N/A': '#9ca3af' };
                     chartColors = statusChartLabels.map(label => cefrColorMap[label.substring(0,2)] || '#6b7280');
                 } else { // 'status'
-                    // Mastery/status is tracked per item, not per word (see the growth
-                    // chart above): the main word has its own status, and each derived
-                    // form has its own independent SRS record/status. Weigh each one
-                    // individually instead of applying the main word's status to its
-                    // whole bundle of derived forms, so this matches the Bank page's
-                    // main+derived total while still reflecting real per-item progress.
+                    const seenStatusTerms = new Set();
+                    for (const w of sourceWords) {
+                        const rk = __canonicalVocabTermKey(w?.originalTerm);
+                        if (rk) seenStatusTerms.add(rk);
+                    }
                     const statusCounts = sourceWords.reduce((acc, word) => {
                         acc[normalizeWordStatus(word.status)]++;
                         for (const entry of collectDerivedFlashcardEntries(word)) {
+                            const dk = __canonicalVocabTermKey(entry?.term || entry?.fullTerm || entry?.speakTerm);
+                            if (!dk || seenStatusTerms.has(dk)) continue;
+                            seenStatusTerms.add(dk);
                             const record = getDerivedSrsRecord(word, entry, entry.sourceType);
                             acc[normalizeWordStatus(record.status)]++;
                         }
