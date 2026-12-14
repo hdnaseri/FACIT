@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.20"></script>
+    <script src="api-utils-v2.js?v=15.0.21"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.20';
+        const APP_VERSION = '15.0.21';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -9865,7 +9865,7 @@ Return ONLY a single valid JSON object matching the schema in Section 6.
   - Spaced constructions ("klare op", "sætte op", "slå op", "bryde ind", "trække fra", "klæde på", "melde ind") are ALWAYS Bucket C phrasal verbs of the SIMPLE verb ("at klare", "at sætte", "at slå", "at bryde", "at trække", "at klæde", "at melde"). Put them ONLY in the simple verb's \`verbPrepositionPatterns\`, \`collocations\`, \`derivedFormsAnalysis.foundVerbs\`, \`wordFamily\`, and \`examples\`.
   - The fused prefixed verb ("at opklare", "at opsætte", "at opslå", "at indbryde", "at fratrække", "at påklæde", "at indmelde") is a SEPARATE lexeme; the spaced form MUST NEVER appear anywhere in its entry (not in \`usageVariants\`, \`foundVerbs\`, \`wordFamily\`, \`verbPrepositionPatterns\`, \`collocations\`, \`derivedPronunciations\`, or \`examples[].for\`).
   - When searching the spaced form ("klare op", "at sætte op"), root = SIMPLE verb ("at klare", "at sætte"), NEVER the prefixed verb. When searching the prefixed verb ("opklare"), analyze it alone and NEVER surface the spaced form.
-  - \`verbConjugations.usageVariants[].type = "separable"\` is FORBIDDEN — ONLY \`"reflexive"\` is allowed.
+  - \`verbConjugations.usageVariants[].type = "separable"\` is FORBIDDEN — ONLY \`"reflexive"\` and \`"reciprocal"\` are allowed.
 
 ════════════════════════════════════════════════════════════════════
 2. MULTI-WORD CLASSIFICATION (CHECK 0 — RUN FIRST IF MULTI-WORD)
@@ -9873,10 +9873,11 @@ Return ONLY a single valid JSON object matching the schema in Section 6.
 Ignore leading markers ("at", "en", "et", "to", "a", "an"). If "{term}" is still multi-word, classify into EXACTLY ONE bucket using the **MANDATORY WORD-COUNT OVERRIDE**:
 Count ALL extra words after the base verb — including particles, prepositions, AND fused adjectives or nouns ("svært"/"let"/"travlt" in "have svært ved"/"have let ved"/"have travlt med", "øje" in "holde øje med", "grin" in "gøre grin med", "grundlag"/"ramme"/"billede" in "danne grundlag for"/"danne ramme om"/"danne sig et billede af"). Any phrase starting with a verb (in any tense, e.g. "har"/"er"/"gør") is Bucket A, B, or C — NEVER Bucket D. **Count Exceptions:** Reflexive \`"sig"\` does NOT add to the extra-word count, and a fixed two-word compound preposition (\`"ud fra"\`, \`"over for"\`, \`"op ad"\`, \`"ned ad"\`, \`"uden om"\`, \`"frem for"\`) counts as ONE preposition — so \`"at forholde sig til"\`, \`"at forsikre sig mod"\`, and \`"at bedømme ud fra"\` are Bucket C, NOT Bucket B.
 
-- **BUCKET A — Reflexive Variant ONLY (\`<verb> sig\`, e.g. "at klare sig"):**
-  - \`partOfSpeech\`: \`"فعل"\`; \`analysisOf\`/\`baseForm\`: simple infinitive ("at klare"); keep full normal verb table.
-  - Add \`"at <verb> sig"\` to \`verbConjugations.usageVariants\` (\`type: "reflexive"\`), \`derivedFormsAnalysis.foundVerbs\`, \`wordFamily\`, \`derivedPronunciations\`, and \`examples\`.
-  - \`infinitive\`/\`display\` MUST be strictly \`"at <verb> sig"\` with NOTHING after "sig" (count words after "sig": if any exist, e.g. ❌ "at gå sig en tur", "at gå sig træt", "at spise sig mæt", "at more sig gul og grøn", those are fixed idioms belonging ONLY in \`collocations\`/\`wordFamily\`, NEVER \`usageVariants\`; ✅ "at gå sig", "at klare sig" — ONLY when bare \`"at <verb> sig"\` is genuinely attested standalone; otherwise omit \`usageVariants\`).
+- **BUCKET A — Reflexive (\`<verb> sig\`, e.g. "at klare sig") OR Reciprocal (\`<verb>-s [optional ad/ved]\`, e.g. "at mødes", "at ses", "at slås", "at skilles", "at følges ad", "at hjælpes ad", "at tales ved") Variant:**
+  - \`partOfSpeech\`: \`"فعل"\`; \`analysisOf\`/\`baseForm\`: simple canonical infinitive ("at klare", "at møde", "at se", "at slå", "at skille", "at følge", "at hjælpe"); keep full normal verb table. *(Independent deponent \`-s\` verbs like "at findes", "at synes", "at lykkes", "at trives", "at skændes" are NOT Bucket A — they stay their OWN standalone root verb!)*
+  - Add to \`verbConjugations.usageVariants\` with \`type: "reflexive"\` OR \`type: "reciprocal"\`, inline \`pronunciation\`, \`derivedFormsAnalysis.foundVerbs\`, \`wordFamily\`, and dedicated \`examples\`.
+  - For \`type: "reflexive"\`: \`infinitive\`/\`display\` MUST be strictly \`"at <verb> sig"\` with NOTHING after "sig" (count words after "sig": if any exist, e.g. ❌ "at gå sig en tur", "at gå sig træt", "at spise sig mæt", "at more sig gul og grøn", those are fixed idioms belonging ONLY in \`collocations\`/\`wordFamily\`, NEVER \`usageVariants\`; ✅ "at gå sig", "at klare sig" — ONLY when bare \`"at <verb> sig"\` is genuinely attested standalone; otherwise omit).
+  - For \`type: "reciprocal"\`: use ONLY when the \`-s\` form has a genuine, common two-way/mutual meaning distinct from plain grammatical passive (e.g. "at mødes" = با هم قرار گذاشتن, "at ses" = همدیگر را دیدن, "at slås" = دعوا کردن، کتک‌کاری کردن, "at skilles" = جدا شدن، طلاق گرفتن, "at følges ad" = همراه هم رفتن, "at hjælpes ad" = به هم کمک کردن) — NEVER put ordinary grammatical passive (e.g. "afbødes", "imødegås", "bygges") in \`usageVariants\`.
   - If "{term}" is this variant, fill \`derivedWordMeaning\` with the variant's own meaning.
 
 - **BUCKET B — Lexical Multi-Word Verb (Base Verb + 2 OR MORE Extra Words, e.g. "at være med til", "at gøre grin med", "at holde øje med", "at have svært ved", "at have travlt med", "at danne grundlag for", "at få nogen til", "at give nogen ret i noget"):**
@@ -9963,7 +9964,8 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
    **IF LANGUAGE IS DANISH:**
    - **A. VERB:**
      - Test ALL derived-noun patterns (on base stem AND common prefixes \`an-, be-, for-, op-, af-, ud-\`, removing \`sig\` first for reflexives): \`-else\` (føle→følelse, beklage→beklagelse, undersøge→undersøgelse, skrive→skrivelse), \`-ing\` (føre→føring, belyse→belysning, handle→handling), \`-ning\` (bygge→bygning, regne→regning, holde→holdning), \`-ring\` (udfordre→udfordring, forsikre→forsikring, styre→styring), \`-er\` (føre→fører, lede→leder, bygge→bygger), \`-sel\` (køre→kørsel, færdes→færdsel), \`-en\` (skelne→skelnen), zero-derivation (lege→leg, tale→tale, holde→hold), \`-tion/-sion\` (producere→produktion, diskutere→diskussion). Special check: "at skaffe" → MUST check "en anskaffelse".
-     - **S-Passive (\`presentPassive\`):** Mandatory whenever natural (stem + \`-s\`, e.g. "bruges", "ses", "afsones", "bygges"). CRITICAL if "{term}" IS the S-passive form (e.g. searching "afsones" → \`analysisOf: "at afsone"\`, \`presentPassive: "گذرانده می‌شود، سپری می‌شود: afsones"\`).
+     - **S-Passive (\`presentPassive\`):** Mandatory whenever natural — bare Danish S-passive word ONLY with NO Persian gloss (stem + \`-s\`, e.g. \`"bruges"\`, \`"ses"\`, \`"afsones"\`, \`"bygges"\`). CRITICAL if "{term}" IS the S-passive form (e.g. searching "afsones" → \`analysisOf: "at afsone"\`, \`presentPassive: "afsones"\`).
+     - **Reciprocal Variant (\`usageVariants\` with \`type: "reciprocal"\`):** Check whether this verb also has a genuinely common two-way/mutual \`-s\` sense distinct from plain passive (e.g. "at møde"→"at mødes", "at se"→"at ses", "at slå"→"at slås", "at skille"→"at skilles", "at følge"→"at følges ad", "at hjælpe"→"at hjælpes ad", "at tale"→"at tales ved"). If YES, add it to \`usageVariants\` (\`type: "reciprocal"\`) with its own concise Persian meaning, inline \`pronunciation\`, \`foundVerbs\`, \`wordFamily\`, and a dedicated example (a verb may legitimately have BOTH \`presentPassive\` AND a \`reciprocal\` \`usageVariants\` entry). NEVER put plain grammatical passive in \`usageVariants\`.
      - **Derived Adjectives:** Test \`-lig\` (forståelig, spiselig), \`-bar\` (bærbar, hørbar), \`-som\` (følsom). Exclude ordinary participles (except CHECK 1C/1D exceptions).
      - **Prepositions:** Recall full DDO valency (including instrumental \`med\`, e.g. "at plette med", "at klappe på", "at lytte til", "at vente på", "at tænke på") AND check EVERY derived adjective/noun separately for its OWN fixed preposition (e.g. "at spænde" → derived adj "spændt på" anchored to "spændt på", NEVER "at spænde spændt på").
    - **B. ADJECTIVE:**
@@ -10130,15 +10132,15 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
     "past": "past form",
     "presentPerfect": "har/er + perfect (Danish) / have/has + past participle (English)",
     "imperative": "imperative form (for defective Danish modal verbs skulle/kunne/måtte/burde/turde or deponent -s verbs findes/lykkes/synes which have NO imperative, return '' or null — never invent fake forms)",
-    "presentPassive": "DANISH ONLY when natural: 'معنی فارسی: s-passive' (e.g. 'استفاده می‌شود: bruges', 'گذرانده می‌شود، سپری می‌شود: afsones'); MANDATORY if searched term is S-passive; null for deponent -s verbs whose present is already -s (e.g. 'at findes') or when unused",
+    "presentPassive": "DANISH ONLY when natural: bare S-passive word ONLY with NO Persian meaning (e.g. 'bruges', 'afsones', 'imødegås'); MANDATORY if searched term is S-passive; null for deponent -s verbs whose present is already -s (e.g. 'at findes') or when unused",
     "presentParticiple": "FORMAT 'معنی فارسی واقعی: verbende'. Danish has NO progressive use of present participle: NEVER write 'در حال + مصدر' or purely mechanical '...کننده' glosses; give real drifted adjective sense first (e.g. 'rasende' = بسیار عصبانی، به‌شدت; 'gennemgående' = کلی، فراگیر، تکرارشونده; 'grædende' = گریان); return null if rare/table-only (e.g. 'findende', 'tacklende') or on non-verb roots",
     "pastParticiple": "FORMAT 'معنی فارسی واقعی: pastParticiple'. Word MUST match presentPerfect's participle (e.g. 'har uddelt'→'uddelt'). HOMOGRAPH RULE: never give noun homograph sense ('begrebet' = درک‌شده، فهمیده‌شده NOT مفهوم; 'fordraget' NOT پیمان). Give real drifted everyday adjective sense first ('fortabt' = سرگردان، ناامید NOT گم‌شده; 'spændt' = مشتاق و کنجکاو NOT کشیده‌شده; 'opblæst' = متکبر، پرمدعا NOT بادشده; 'afholdt' = محبوب; 'udsøgt' = نفیس، ممتاز; 'udsat' = آسیب‌پذیر، در معرض خطر; 'bestemt' = مشخص، قطعی; 'sparket' = اخراج‌شده); must agree with adjectiveForms if listed there; null if unused or on non-verb roots",
     "usageVariants": [
       {
-        "type": "reflexive (ONLY allowed value; 'separable' is FORBIDDEN; if verb has multiple distinct reflexive uses, add one object per use)",
-        "infinitive": "strictly 'at <verb> sig' (no extra words after sig)",
+        "type": "reflexive | reciprocal ('separable' is FORBIDDEN; use 'reciprocal' ONLY for genuine two-way/mutual -s senses like 'at mødes', 'at ses', 'at slås', 'at skilles', 'at følges ad' — NEVER for plain grammatical passive; add one object per distinct variant)",
+        "infinitive": "for reflexive: strictly 'at <verb> sig' (no extra words after sig); for reciprocal: 'at <verb>-s' or fixed reciprocal particle form (e.g. 'at mødes', 'at slås', 'at følges ad')",
         "display": "same as infinitive",
-        "meaning": "ONE concise primary Persian meaning (e.g. 'خاموش شدن (موتور)' — NEVER a comma-crammed multi-sense list)",
+        "meaning": "ONE concise primary Persian meaning (e.g. 'خاموش شدن (موتور)' or 'با هم قرار گذاشتن' — NEVER a comma-crammed multi-sense list)",
         "pronunciation": { "ipa": "/.../", "guide": "... (MANDATORY inline)" }
       }
     ]
@@ -10181,7 +10183,7 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
 - **Case 1 ("venlig" searched — derived adj from noun, 2-level family):** \`analysisOf\`/\`baseForm\`: \`"en ven"\`, \`partOfSpeech\`: \`"اسم"\`, \`translation\`: \`"دوست"\`, \`derivedWordMeaning\`: \`"دوستانه"\`, \`nounForms\`: \`en ven\` + \`en venlighed\` + \`et venskab\` (all 4 forms each, matched 1-to-1 in \`foundNouns\`), \`adjectiveForms\`: \`venlig\` + \`uvenlig\` (matched in \`foundAdjectives\`), \`explanation\`: about \`"en ven"\`, examples for \`en ven\`, \`venlig\`, \`en venlighed\`, \`et venskab\`, \`uvenlig\`.
 - **Case 2 ("hensigtsmæssig" searched — \`-mæssig\` + linking \`-s-\`):** \`analysisOf\`/\`baseForm\`: \`"en hensigt"\`, \`partOfSpeech\`: \`"اسم"\`, \`translation\`: \`"قصد، هدف، منظور"\`, \`derivedWordMeaning\`: \`"مناسب، شایسته، کارآمد"\`, \`nounForms\`: \`en hensigt\`, \`adjectiveForms\`: \`hensigtsmæssig\`, \`explanation\`: ONLY about \`"en hensigt"\`.
 - **Case 3 ("en udfordring" / "en uddannelse" searched — verbal noun even with \`en\`):** \`analysisOf\`/\`baseForm\`: \`"at udfordre"\` / \`"at uddanne"\`, \`partOfSpeech\`: \`"فعل"\`, \`translation\`: verb meaning, \`nounMeaning\`: pure Persian noun («چالش» / «آموزش، تحصیل»), \`derivedWordMeaning\`: same noun meaning, \`verbMeaning\`: \`null\`, BOTH \`verbConjugations\` AND \`nounForms\` populated.
-- **Case 4 ("afsones" searched — S-passive):** \`analysisOf\`/\`baseForm\`: \`"at afsone"\` (NEVER \`"at afsones"\`), \`partOfSpeech\`: \`"فعل"\`, \`verbConjugations.presentPassive\`: \`"گذرانده می‌شود، سپری می‌شود: afsones"\` (MANDATORY so literal searched form appears).
+- **Case 4 ("afsones" searched — S-passive):** \`analysisOf\`/\`baseForm\`: \`"at afsone"\` (NEVER \`"at afsones"\`), \`partOfSpeech\`: \`"فعل"\`, \`verbConjugations.presentPassive\`: \`"afsones"\` (bare Danish S-passive word ONLY, no Persian gloss; MANDATORY so literal searched form appears).
 - **Case 5 ("udsatte" searched — \`-sætte\` plural participle-adj):** \`analysisOf\`/\`baseForm\`: \`"at udsætte"\`, \`partOfSpeech\`: \`"فعل"\`, \`verbConjugations.pastParticiple\`: \`"آسیب‌پذیر، در معرض خطر: udsat"\` (MUST agree with \`adjectiveForms\`), \`adjectiveForms\`: \`common: "udsat"\`, \`neuter: "udsat"\`, \`plural: "udsatte"\`, \`meaning: "آسیب‌پذیر، در معرض خطر"\`, \`derivedWordMeaning\`: \`"آسیب‌پذیر، در معرض خطر"\`.
 - **Case 6 ("har svært ved" searched — Bucket B 3+-word verb):** \`analysisOf\`/\`baseForm\`: \`"at have svært ved"\`, \`partOfSpeech\`: \`"عبارت فعلی"\`, \`verbConjugations\`/\`nounForms\`/\`adjectiveForms\`: all \`null\`, \`wordFamily\`/\`found*\`: \`[]\`, \`derivationDirection\`: \`"none"\`, \`pronunciation\`: full IPA + Persian guide for \`"have svært ved"\`.
 
@@ -15784,6 +15786,9 @@ Conversation History:
                             }
                             return nextVariant;
                         }
+                        if (variantType === 'reciprocal') {
+                            return nextVariant;
+                        }
                         if (variantType === 'reflexive' && isPureReflexiveUsageVariant(variantInfinitive)) {
                             return nextVariant;
                         }
@@ -16592,6 +16597,7 @@ Conversation History:
                     const variantInfinitive = String(variant?.infinitive || variant?.display || '').trim();
                     const variantPattern = extractVerbPlusPrepositionPattern(variantInfinitive, { allowAmbiguous: true });
                     if (!variantPattern || variantPattern.normalizedVerb !== ownerVerbKey) return;
+                    if (String(variant?.type || '').trim().toLowerCase() === 'reciprocal') return;
                     if (isPureReflexiveUsageVariant(variantInfinitive)) return;
                     const preposition = String(variantPattern.preposition || '').trim().toLowerCase();
                     if (!preposition) return;
@@ -18578,7 +18584,7 @@ Conversation History:
 
                 if (includeUsageVariants) {
                     const usageVariants = getVerbUsageVariantEntries(source?.verbConjugations);
-                    const variantLabelMap = { reflexive: 'فعل انعکاسی' };
+                    const variantLabelMap = { reflexive: 'فعل انعکاسی', reciprocal: 'دوطرفه' };
                     usageVariants.forEach((variant, index) => {
                         const fullVariantTerm = String(variant?.infinitive || '').trim();
                         const displayVariantTerm = String(
@@ -18611,6 +18617,7 @@ Conversation History:
                             ownerVerbKey &&
                             variantPattern.normalizedVerb === ownerVerbKey &&
                             !isCanonicalSeparable &&
+                            variantType !== 'reciprocal' &&
                             !isPureReflexiveUsageVariant(fullVariantTerm || displayVariantTerm)
                         ) {
                             return;
@@ -23876,7 +23883,7 @@ Rules:
                                 includesTerm: aiDataIncludesSearchTerm(directData, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-                                ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+                                ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive or reciprocal variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
                                 : `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the exact searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalDirectGaps.join('; ') || 'none listed'}.`;
                             directData = await __callGeminiKeepFirstPass(directData, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], directCallConfig);
                             if (!isSearchOperationAlive(opId)) return;
@@ -24166,7 +24173,7 @@ Rules:
                                 includesTerm: aiDataIncludesSearchTerm(analysisData, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-                            ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+                            ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive or reciprocal variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
                             : `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalAnalysisGaps.join('; ') || 'none listed'}.`;
                         analysisData = await __callGeminiKeepFirstPass(
                             analysisData,
@@ -27900,10 +27907,11 @@ CRITICAL — HOMOGRAPH DISAMBIGUATION: The user was shown multiple unrelated lex
                 const variantType = String(variant?.type || '').trim().toLowerCase();
                 const looksLikeSpecialVariant = (
                     variantType === 'reflexive' ||
+                    variantType === 'reciprocal' ||
                     variantType === 'separable' ||
                     isLikelyDanishDerivedVerbVariantTerm(fullInfinitive)
                 );
-                if ((variantType === 'reflexive' || variantType === 'separable') && fullInfinitive) return fullInfinitive;
+                if ((variantType === 'reflexive' || variantType === 'reciprocal' || variantType === 'separable') && fullInfinitive) return fullInfinitive;
                 if (looksLikeSpecialVariant && fullInfinitive) return fullInfinitive;
                 if (explicitDisplay) return explicitDisplay;
                 return fullInfinitive || ownerDisplay;
@@ -33864,6 +33872,22 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				});
 			} catch (e) {}
 
+				const extractBarePassiveWord = (rawPassive) => {
+					const rawStr = String(rawPassive || '').trim();
+					if (!rawStr) return '';
+					return (rawStr.includes(':') ? (splitMeaningPairSmart(rawStr)?.word || rawStr) : rawStr).trim();
+				};
+				const shouldShowSearchedPassiveRow = (rawPassive) => {
+					const passiveWord = extractBarePassiveWord(rawPassive);
+					if (!passiveWord) return false;
+					if (typeof __isOpenedWithTermMatch === 'function' && __isOpenedWithTermMatch(passiveWord)) return true;
+					// Also show in freshly-searched unsaved temp view (renderTempWordView) when user literally searched the S-passive form
+					if (!wordData?.id && data?.searchedTerm) {
+						const searchedBare = __tickStrictNormalize(String(data.searchedTerm).replace(/^(at|to)\s+/i, '').trim());
+						if (searchedBare && searchedBare === __tickStrictNormalize(passiveWord)) return true;
+					}
+					return false;
+				};
 				const renderVerbDerivedTable = (items, title, isDerivedStyle = true) => {
 					if (!items || items.length === 0) return '';
 					const showPersianLabels = true;
@@ -33877,13 +33901,14 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 						{ key: 'past', label: 'گذشته ساده' },
 						{ key: 'presentPerfect', label: 'حال کامل' },
 						{ key: 'imperative', label: 'امری' },
+						{ key: 'presentPassive', label: 'مجهول' },
 						{ key: 'presentParticiple', label: 'صفت فاعلی' },
 						{ key: 'pastParticiple', label: 'اسم مفعول' },
-						{ key: 'presentPassive', label: 'مجهول' },
-						{ key: 'reflexiveVariant', label: 'فعل انعکاسی' }
+						{ key: 'reflexiveVariant', label: 'فعل انعکاسی' },
+						{ key: 'reciprocalVariant', label: 'دوطرفه' }
 					].filter(r => r.show !== false);
 
-					// Each item may carry its own reflexive/separable usage variants
+					// Each item may carry its own reflexive/reciprocal usage variants
 					// (verbConjugations.usageVariants) — resolve one variant per type
 					// per verb so the grid can show them exactly like the single-verb
 					// table does, instead of silently dropping them when 2+ derived
@@ -33895,7 +33920,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 						const byType = {};
 						variants.forEach((variant) => {
 							const t = String(variant?.type || '').trim().toLowerCase();
-							if (t === 'reflexive' && !byType[t]) byType[t] = variant;
+							if ((t === 'reflexive' || t === 'reciprocal') && !byType[t]) byType[t] = variant;
 						});
 						itemVariantsByType.set(v, byType);
 					});
@@ -33912,8 +33937,13 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 
 					const visibleRows = rows.filter(row => {
 						if (row.key === 'reflexiveVariant') {
-							const type = 'reflexive';
-							return items.some(v => v && itemVariantsByType.get(v)?.[type]);
+							return items.some(v => v && itemVariantsByType.get(v)?.reflexive);
+						}
+						if (row.key === 'reciprocalVariant') {
+							return items.some(v => v && itemVariantsByType.get(v)?.reciprocal);
+						}
+						if (row.key === 'presentPassive') {
+							return items.some(v => v && shouldShowSearchedPassiveRow(v.presentPassive));
 						}
 						const hasData = items.some(v => v && v[row.key]);
 						return hasData || row.key === 'infinitive' || row.key === 'meaning';
@@ -33924,17 +33954,15 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         // این تابع علاوه بر HTML خودِ سلول، مشخص می‌کند آیا این ردیف باید
                         // «قابل‌افزودن به واژگان جستجوشده» باشد یا نه — طبق قاعده‌ی کاربر:
                         // فقط مصدر (وقتی خودِ فعل مشتق است، نه فعل ریشه)، صفت فاعلی، اسم
-                        // مفعول، فعل انعکاسی و فعل جداشدنی؛ نه حالت‌های صرفی ساده (حال/گذشته/
-                        // حال کامل/امری). این جدول (renderVerbDerivedTable) فقط وقتی صدا زده
-                        // می‌شود که خودِ ریشه فعل نباشد (!isRootVerb)، پس مصدرِ اینجا همیشه
-                        // مصدرِ یک فعل مشتق است.
+                        // مفعول، فعل انعکاسی و حالت دوطرفه؛ نه حالت‌های صرفی ساده (حال/گذشته/
+                        // حال کامل/امری/مجهول).
                         const renderVerbFormCellValue = (verbEntry, rowKey) => {
                             const baseVerbVal = String(verbEntry?.infinitive || '').trim();
                             const baseVerbBare = cleanBareDanishTerm(baseVerbVal);
                             const baseMatchesOpened = !!verbColumnBaseMatchesOpened.get(verbEntry);
 
-                            if (rowKey === 'reflexiveVariant') {
-                                const type = 'reflexive';
+                            if (rowKey === 'reflexiveVariant' || rowKey === 'reciprocalVariant') {
+                                const type = rowKey === 'reciprocalVariant' ? 'reciprocal' : 'reflexive';
                                 const variant = itemVariantsByType.get(verbEntry)?.[type];
                                 if (!variant) return { html: `<span class="block w-full text-left whitespace-nowrap">-</span>`, clickable: false };
                                 const termVal = String(variant.display || variant.infinitive || '').trim();
@@ -33953,7 +33981,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                                 const html = meaning ? renderUsageVariantPair(wordHtml, meaning) : `<span class="block w-full text-left whitespace-nowrap">${wordHtml}</span>`;
                                 return { html, clickable: !!termVal, term: termVal, meaning: meaning || '', pos: 'فعل' };
                             }
-                            const raw = String(verbEntry?.[rowKey] || '').trim();
+                            const raw = rowKey === 'presentPassive'
+                                ? extractBarePassiveWord(verbEntry?.presentPassive)
+                                : String(verbEntry?.[rowKey] || '').trim();
                             const val = raw || '-';
                             // 🔴 قاعده اساسی: از یک ستون هرگز نباید دو کلمه هم‌زمان سبز شوند.
                             // اگر فرم پایه تطبیق یافته باشد، یا متن فرم صرفی با فرم پایه یکی باشد، فقط فرم پایه سبز می‌شود.
@@ -33974,7 +34004,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             const verbKeyForSearched = normalizeVerbKey(verbEntry?.infinitive || '');
                             const isRootColumn = !!(isRootVerb && verbKeyForSearched && rootVerbKey && verbKeyForSearched === rootVerbKey);
                             const allowSearched = isBaseVerbRow && !isRootColumn;
-                            if ((rowKey === 'presentParticiple' || rowKey === 'pastParticiple' || rowKey === 'presentPassive') && raw && raw !== '-' && SHOW_PARTICIPLE_MEANINGS) {
+                            if ((rowKey === 'presentParticiple' || rowKey === 'pastParticiple') && raw && raw !== '-' && SHOW_PARTICIPLE_MEANINGS) {
                                 let meaningFromValue = '';
                                 let wordFromValue = raw;
                                 if (raw.includes(':')) {
@@ -33987,14 +34017,14 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                                     }
                                 }
                                 let meaning = toPrimaryMeaning(meaningFromValue);
-                                if (!meaning && rowKey !== 'presentPassive') {
+                                if (!meaning) {
                                     const meaningKey = rowKey === 'presentParticiple' ? 'presentParticipleMeaning' : 'pastParticipleMeaning';
                                     meaning = toPrimaryMeaning(verbEntry?.[meaningKey]);
                                 }
                                 if (!meaning) meaning = toPrimaryMeaning(findMeaningFromPairs(data.wordFamily, wordFromValue));
-                                const partPos = rowKey === 'presentParticiple' ? 'صفت فاعلی' : (rowKey === 'pastParticiple' ? 'اسم مفعول' : 'فعل');
-                                if (meaning) return { html: renderWordMeaningPair(__decorateTickWord(wordFromValue, allowGreen, allowSearched), meaning), clickable: rowKey !== 'presentPassive', term: wordFromValue, meaning, pos: partPos };
-                                return { html: `<span class="block w-full text-left whitespace-nowrap">${__decorateTickText(val, allowGreen, allowSearched)}</span>`, clickable: rowKey !== 'presentPassive' && !!wordFromValue, term: wordFromValue, meaning: '', pos: partPos };
+                                const partPos = rowKey === 'presentParticiple' ? 'صفت فاعلی' : 'اسم مفعول';
+                                if (meaning) return { html: renderWordMeaningPair(__decorateTickWord(wordFromValue, allowGreen, allowSearched), meaning), clickable: true, term: wordFromValue, meaning, pos: partPos };
+                                return { html: `<span class="block w-full text-left whitespace-nowrap">${__decorateTickText(val, allowGreen, allowSearched)}</span>`, clickable: !!wordFromValue, term: wordFromValue, meaning: '', pos: partPos };
                             }
                             if (rowKey === 'infinitive') {
                                 const isRootBaseVerb = isRootColumn;
@@ -34087,9 +34117,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 					if (verbConjugations.past) verbItems.push({ label: 'گذشته ساده', value: verbConjugations.past });
 					if (verbConjugations.presentPerfect) verbItems.push({ label: 'حال کامل', value: verbConjugations.presentPerfect });
 					if (verbConjugations.imperative) verbItems.push({ label: 'امری', value: verbConjugations.imperative });
+					if (shouldShowSearchedPassiveRow(verbConjugations.presentPassive)) {
+						verbItems.push({ label: 'مجهول', value: extractBarePassiveWord(verbConjugations.presentPassive), kind: 'presentPassive' });
+					}
 					if (verbConjugations.presentParticiple) verbItems.push({ label: 'صفت فاعلی', value: verbConjugations.presentParticiple, kind: 'presentParticiple' });
 					if (verbConjugations.pastParticiple) verbItems.push({ label: 'اسم مفعول', value: verbConjugations.pastParticiple, kind: 'pastParticiple' });
-					if (verbConjugations.presentPassive) verbItems.push({ label: 'مجهول', value: verbConjugations.presentPassive, kind: 'presentPassive' });
                     const verbVariantItems = verbDerivedVariantEntries
                         .filter((entry) => String(entry?.sourceType || '').trim() !== 'verbPrepositionPatterns')
                         // BUGFIX: entries with type 'derived' are the synthetic "primary derived verb"
@@ -34203,9 +34235,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 								let clickTermForRow = '';
 								let clickMeaningForRow = '';
 								let clickPosForRow = '';
-								if ((item.kind === 'presentParticiple' || item.kind === 'pastParticiple' || item.kind === 'presentPassive') && SHOW_PARTICIPLE_MEANINGS) {
+								if ((item.kind === 'presentParticiple' || item.kind === 'pastParticiple') && SHOW_PARTICIPLE_MEANINGS) {
 									let meaning = toPrimaryMeaning(meaningFromValue);
-									if (!meaning && item.kind !== 'presentPassive') {
+									if (!meaning) {
 										const key = item.kind === 'presentParticiple' ? 'presentParticipleMeaning' : 'pastParticipleMeaning';
 										meaning = toPrimaryMeaning(verbConjugations?.[key]);
 									}
@@ -34222,11 +34254,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 										// (که خط‌تیره/سبز درستش را دارد) دوباره استفاده می‌شود.
 										valueHtml = renderWordMeaningPair(valueHtml, meaning);
 									}
-									if (item.kind !== 'presentPassive') {
-										clickTermForRow = wordFromValue;
-										clickMeaningForRow = meaning || '';
-										clickPosForRow = item.kind === 'presentParticiple' ? 'صفت فاعلی' : 'اسم مفعول';
-									}
+									clickTermForRow = wordFromValue;
+									clickMeaningForRow = meaning || '';
+									clickPosForRow = item.kind === 'presentParticiple' ? 'صفت فاعلی' : 'اسم مفعول';
 								}
                                 if (item.kind === 'usageVariant') {
                                     const meaning = toPrimaryMeaning(item.meaning || meaningFromValue || findMeaningFromPairs(data.wordFamily, item.fullTerm || wordFromValue));
@@ -34251,7 +34281,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                                     }
                                 }
 
-								const isFitCandidate = item.kind === 'presentParticiple' || item.kind === 'pastParticiple' || item.kind === 'presentPassive' || item.kind === 'usageVariant';
+								const isFitCandidate = item.kind === 'presentParticiple' || item.kind === 'pastParticiple' || item.kind === 'usageVariant';
 								const isClickableRow = !!clickTermForRow;
 								let clickInfo;
 								if (isRootBaseVerbRow) {
@@ -36043,7 +36073,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                                 includesTerm: aiDataIncludesSearchTerm(data, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-						? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+						? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive or reciprocal variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
 						: `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/tables, OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalPromptGaps.join('; ') || 'none listed'}.`;
 					data = await __callGeminiKeepFirstPass(data, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], mainPromptCallConfig);
 					if (!data || !data.translation || !data.partOfSpeech) {
@@ -59456,7 +59486,7 @@ Return a JSON object: {
                                         matchedForm: displayValue,
                                         displayTerm: displayValue,
                                         openWordId: word.id,
-                                        formType: 'derivedReflexiveVerb',
+                                        formType: variant.type === 'reciprocal' ? 'derivedReciprocalVerb' : 'derivedReflexiveVerb',
                                         autocompleteType: 'derived',
                                         rootWord: word.originalTerm,
                                         derivedMeaning: variant.meaning || ''
