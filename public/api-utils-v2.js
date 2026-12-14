@@ -173,25 +173,28 @@ function normalizeModelId(modelId) {
     return null;
 }
 
-function resolveModelThinkingConfig(modelId, intent, customThinkingLevel = null) {
+function resolveModelThinkingConfig(modelId, intent, customThinkingLevel = null, options = {}) {
     const cfg = getModelConfig(modelId);
     const isQuick = intent === 'quick';
     const supportsMinimal = cfg ? !!cfg.thinking?.supportsMinimal : false;
+    const includeThoughts = options?.includeThoughts === true;
 
+    let resolvedLevel = null;
     if (customThinkingLevel) {
         const reqLevel = String(customThinkingLevel).toLowerCase();
-        const safeLevel = (reqLevel === 'minimal' && !supportsMinimal) ? 'low' : reqLevel;
-        return { thinkingLevel: safeLevel };
-    }
-    if (cfg?.thinking) {
+        resolvedLevel = (reqLevel === 'minimal' && !supportsMinimal) ? 'low' : reqLevel;
+    } else if (cfg?.thinking) {
         const level = isQuick ? cfg.thinking.quick : cfg.thinking.strong;
-        if (level) return { thinkingLevel: level };
+        if (level) resolvedLevel = level;
+    } else if (/^gemini-[3-9]/i.test(String(modelId || ''))) {
+        // Safe fallback for any future/unregistered Gemini 3+/4+/5+ model forced by ID
+        resolvedLevel = isQuick ? 'low' : 'medium';
     }
-    // Safe fallback for any future/unregistered Gemini 3+/4+/5+ model forced by ID
-    if (/^gemini-[3-9]/i.test(String(modelId || ''))) {
-        return { thinkingLevel: isQuick ? 'low' : 'medium' };
-    }
-    return null;
+
+    if (!resolvedLevel) return null;
+    return includeThoughts
+        ? { thinkingLevel: resolvedLevel, includeThoughts: true }
+        : { thinkingLevel: resolvedLevel };
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -201,6 +204,7 @@ function resolveModelThinkingConfig(modelId, intent, customThinkingLevel = null)
 let cachedGeminiKeys = [];
 let cachedGeminiKeysPromise = null;
 let apiKeyStatsRefreshPromise = null;
+const modelsRejectingIncludeThoughts = new Set();
 
 const KEY_RUNTIME_STATE_STORAGE_KEY = 'facit_gemini_key_runtime_state_v1';
 const KEY_SELECTOR_META_STORAGE_KEY = 'facit_gemini_key_selector_meta_v1';
@@ -627,12 +631,15 @@ function getOrderedKeys(keys, targetModel = null, options = {}) {
     }
 
     // Sticky key affinity for cache-benefiting prompts (e.g. requests with a static systemInstruction):
-    // Gemini's Implicit Prefix Cache is scoped per API key / project and stays warm for ~5 minutes.
-    // Reusing the last healthy key when it is idle (not inFlight, no recent failures, no rate-limit cooldown)
-    // maximizes cache hit rate while still immediately falling back to other keys on concurrency, 429, or 503.
+    // Gemini's Implicit Prefix Cache is scoped per (API key / project, model) and stays warm for ~5 minutes.
+    // Match by targetModel first so quick-mode preflight (flash-lite) doesn't hijack the strong model's
+    // warm master-prompt cache key, while still falling back immediately on concurrency, 429, or 503.
     if (options?.preferStickyKey && ordered.length > 1) {
-        const stickyId = keySelectorMeta.lastSuccessStateId;
-        const stickyAge = nowMs() - (keySelectorMeta.lastSuccessAt || 0);
+        const modelEntry = targetModel && keySelectorMeta.lastSuccessByModel && keySelectorMeta.lastSuccessByModel[targetModel];
+        const fallbackGlobalMatches = !modelEntry && (!targetModel || !keySelectorMeta.lastSuccessModel || keySelectorMeta.lastSuccessModel === targetModel);
+        const stickyId = modelEntry?.stateId || (fallbackGlobalMatches ? keySelectorMeta.lastSuccessStateId : null);
+        const stickyAt = modelEntry?.at || (fallbackGlobalMatches ? (keySelectorMeta.lastSuccessAt || 0) : 0);
+        const stickyAge = nowMs() - stickyAt;
         if (stickyId && stickyAge >= 0 && stickyAge <= 5 * 60 * 1000) {
             const idx = ordered.findIndex(k => getKeyStateId(k) === stickyId);
             if (idx > 0) {
@@ -644,6 +651,20 @@ function getOrderedKeys(keys, targetModel = null, options = {}) {
                     ordered.unshift(stickyKey);
                 }
             }
+        }
+    }
+
+    // If a key already timed out earlier during this exact API call, move it to the back so the
+    // fallback model tries a fresh key/project first (without dropping the key if none other remain).
+    if (options?.deprioritizeStateIds && options.deprioritizeStateIds.size > 0 && ordered.length > 1) {
+        const fresh = [];
+        const deprioritized = [];
+        for (const k of ordered) {
+            if (options.deprioritizeStateIds.has(getKeyStateId(k))) deprioritized.push(k);
+            else fresh.push(k);
+        }
+        if (fresh.length > 0 && deprioritized.length > 0) {
+            ordered = fresh.concat(deprioritized);
         }
     }
 
@@ -728,7 +749,13 @@ function markKeySuccess(keyObj, model = null) {
     if (stateId) {
         keySelectorMeta.lastSuccessStateId = stateId;
         keySelectorMeta.lastSuccessAt = now;
-        if (model) keySelectorMeta.lastSuccessModel = model;
+        if (model) {
+            keySelectorMeta.lastSuccessModel = model;
+            if (!keySelectorMeta.lastSuccessByModel || typeof keySelectorMeta.lastSuccessByModel !== 'object') {
+                keySelectorMeta.lastSuccessByModel = {};
+            }
+            keySelectorMeta.lastSuccessByModel[model] = { stateId, at: now };
+        }
         persistKeySelectorMeta();
     }
 }
@@ -911,6 +938,7 @@ function normalizeSystemInstruction(raw) {
  */
 async function readGeminiSSEStream(response, options = {}) {
     const idleTimeoutMs = options.idleTimeoutMs || 35000;
+    const firstChunkTimeoutMs = options.firstChunkTimeoutMs || idleTimeoutMs;
     const maxDurationMs = options.maxDurationMs || 180000;
     const externalSignal = options.signal;
     const abortController = options.abortController;
@@ -927,18 +955,26 @@ async function readGeminiSSEStream(response, options = {}) {
     let lastPromptFeedback = null;
     let buffer = '';
     let timedOut = false;
+    let timeoutPhase = null;
+    let timeoutMs = null;
+    let receivedAnyBytes = false;
     let idleTimer = null;
     let hardCapTimer = null;
 
-    const triggerTimeout = () => {
+    const triggerTimeout = (phase, ms) => {
+        if (timedOut) return;
         timedOut = true;
+        timeoutPhase = phase;
+        timeoutMs = ms;
         try { abortController?.abort(); } catch {}
         try { reader.cancel().catch(() => {}); } catch {}
     };
 
     const resetIdleTimer = () => {
         if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(triggerTimeout, idleTimeoutMs);
+        const ms = receivedAnyBytes ? idleTimeoutMs : firstChunkTimeoutMs;
+        const phase = receivedAnyBytes ? 'stream_idle' : 'first_chunk';
+        idleTimer = setTimeout(() => triggerTimeout(phase, ms), ms);
     };
 
     const onExternalAbort = () => {
@@ -954,7 +990,7 @@ async function readGeminiSSEStream(response, options = {}) {
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
-    hardCapTimer = setTimeout(triggerTimeout, maxDurationMs);
+    hardCapTimer = setTimeout(() => triggerTimeout('max_duration', maxDurationMs), maxDurationMs);
     resetIdleTimer();
 
     const processEventLine = (line) => {
@@ -1006,6 +1042,7 @@ async function readGeminiSSEStream(response, options = {}) {
             const { value, done } = await reader.read();
             if (done) break;
             if (value && value.byteLength > 0) {
+                receivedAnyBytes = true;
                 resetIdleTimer();
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split(/\r?\n/);
@@ -1027,6 +1064,8 @@ async function readGeminiSSEStream(response, options = {}) {
         if (timedOut) {
             const err = new Error('TIMEOUT');
             err.code = 'TIMEOUT';
+            err.timeoutPhase = timeoutPhase || 'stream_idle';
+            err.timeoutMs = timeoutMs || idleTimeoutMs;
             throw err;
         }
         if (externalSignal?.aborted) {
@@ -1045,6 +1084,8 @@ async function readGeminiSSEStream(response, options = {}) {
     if (timedOut) {
         const err = new Error('TIMEOUT');
         err.code = 'TIMEOUT';
+        err.timeoutPhase = timeoutPhase || 'stream_idle';
+        err.timeoutMs = timeoutMs || idleTimeoutMs;
         throw err;
     }
 
@@ -1083,11 +1124,14 @@ async function fetchWithRetry(url, options = {}, config = RETRY_CONFIG) {
             }
             const timeoutId = setTimeout(() => controller.abort(), config.timeout);
             let response;
+            const keepExternalAbortForStream = Boolean(config?.keepAbortSignalAfterHeaders);
             try {
                 response = await fetch(url, { ...options, signal: controller.signal });
             } finally {
                 clearTimeout(timeoutId);
-                if (externalSignal) {
+                // For streaming SSE responses, keep the abort bridge alive after HTTP 200 headers
+                // so readGeminiSSEStream timeouts / user cancellations genuinely abort the live HTTP body.
+                if (externalSignal && !(keepExternalAbortForStream && response && response.ok)) {
                     try { externalSignal.removeEventListener('abort', onExternalAbort); } catch {}
                 }
             }
@@ -1132,6 +1176,8 @@ async function fetchWithRetry(url, options = {}, config = RETRY_CONFIG) {
                 }
                 const err = new Error('TIMEOUT');
                 err.code = 'TIMEOUT';
+                err.timeoutPhase = 'headers';
+                err.timeoutMs = config.timeout;
                 throw err;
             }
 
@@ -1282,9 +1328,8 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
     const isQuick = intent === 'quick';
     const isForegroundRequest = customRetryConfig?.source !== 'auto-word-update';
     const useStreaming = !isQuick && customRetryConfig?.stream !== false && typeof TextDecoder !== 'undefined';
-    // For streaming strong-mode requests, allow up to 75s for initial HTTP response headers / cold
-    // prefill, then keep the stream alive with a 35s idle-chunk timeout (up to 180s total).
-    const requestTimeout = customRetryConfig?.timeout || (isQuick ? 25000 : (useStreaming ? 75000 : 55000));
+    // Base timeout (overridden adaptively per model/round for streaming strong requests below).
+    const requestTimeout = customRetryConfig?.timeout || (isQuick ? 25000 : (useStreaming ? 55000 : 55000));
     const effectiveRetryConfig = {
         ...RETRY_CONFIG,
         timeout: requestTimeout,
@@ -1319,327 +1364,446 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
     );
     const preferStickyKey = Boolean(normalizedSystemInstruction || customRetryConfig?.preferStickyKey);
 
-    // Try each model
-    for (let modelIdx = 0; modelIdx < modelsToTry.length; modelIdx++) {
-        const model = modelsToTry[modelIdx];
-        const hasFallbackModel = modelIdx < modelsToTry.length - 1;
-        triedModels.push(model);
-        let keysToTry = getOrderedKeys(cachedGeminiKeys, model, { preferStickyKey });
+    const callStartedAt = nowMs();
+    const canMultiRoundRecover = isForegroundRequest && !isQuick && modelsToTry.length > 1;
+    const maxRounds = canMultiRoundRecover ? 3 : 1;
+    const timedOutKeyIds = new Set();
+    const transientFailedModels = new Set();
 
-        let transientFailCountForModel = 0;
-        let timeoutCountForModel = 0;
-        let abortModelEarly = false;
-        let networkTrouble = false;
-
-        // If no keys are immediately ready, check if all keys are in a short cooldown we can wait out
-        if (keysToTry.length === 0) {
-            const all = cachedGeminiKeys || [];
-            let minWait = Infinity;
-            for (const k of all) {
-                const st = getKeyState(getKeyStateId(k));
-                if (st.disabledUntil && nowMs() < st.disabledUntil) continue;
-                const waitGlobal = (st.cooldownUntil || 0) - nowMs();
-                const waitModel = (st.modelCooldowns?.[model] || 0) - nowMs();
-                const wait = Math.max(waitGlobal, waitModel);
-                if (wait > 0 && wait < minWait) minWait = wait;
+    const sleepAbortable = (ms, signal) => new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+        }
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(new DOMException('Aborted', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+            if (signal) {
+                try { signal.removeEventListener('abort', onAbort); } catch {}
             }
-            if (Number.isFinite(minWait) && minWait > 0 && minWait <= 8000) {
-                console.log(`⏳ [AI] Waiting ${Math.ceil(minWait)}ms for key cooldown on ${model}...`);
-                await new Promise(r => setTimeout(r, minWait));
+            resolve();
+        }, ms);
+        if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+
+    const recordTransientModelCooldown = (model) => {
+        if (transientFailedModels.has(model)) return;
+        transientFailedModels.add(model);
+        try {
+            const ms = getModelState(model);
+            ms.failCount = (ms.failCount || 0) + 1;
+            const delay = isForegroundRequest
+                ? Math.min(30 * 1000, 20000 * Math.pow(1.25, Math.min(2, (ms.failCount || 1) - 1)))
+                : Math.min(45 * 1000, 15000 * Math.pow(1.5, Math.min(3, (ms.failCount || 1) - 1)));
+            ms.cooldownUntil = nowMs() + delay;
+            persistModelRuntimeState();
+        } catch {}
+    };
+
+    // Try models across up to maxRounds (Round 1 = normal full-quality pass; Round 2-3 = foreground
+    // overload/timeout recovery across the SAME strong models with jittered backoff and lighter thinking).
+    for (let round = 1; round <= maxRounds; round++) {
+        const isRecoveryRound = round > 1;
+        let roundHadTransientOverload = false;
+        let roundHadTimeout = false;
+        let roundNetworkTrouble = false;
+
+        for (let modelIdx = 0; modelIdx < modelsToTry.length; modelIdx++) {
+            const model = modelsToTry[modelIdx];
+            const hasFallbackModel = modelIdx < modelsToTry.length - 1;
+            if (!triedModels.includes(model)) triedModels.push(model);
+            let keysToTry = getOrderedKeys(cachedGeminiKeys, model, {
+                preferStickyKey,
+                deprioritizeStateIds: timedOutKeyIds
+            });
+
+            let transientFailCountForModel = 0;
+            let timeoutCountForModel = 0;
+            let abortModelEarly = false;
+            let networkTrouble = false;
+
+            // Adaptive streaming timeouts: fail over faster when other strong models remain, while
+            // includeThoughts streaming keeps live reasoning requests from falsely hitting idle timeout.
+            const attemptHeaderTimeout = customRetryConfig?.timeout || (
+                isQuick
+                    ? 25000
+                    : (useStreaming
+                        ? (isRecoveryRound ? (hasFallbackModel ? 30000 : 45000) : (hasFallbackModel ? 35000 : 55000))
+                        : 55000)
+            );
+            const attemptFirstChunkTimeout = customRetryConfig?.firstChunkTimeoutMs || customRetryConfig?.idleTimeoutMs || (
+                isRecoveryRound ? (hasFallbackModel ? 30000 : 40000) : (hasFallbackModel ? 35000 : 45000)
+            );
+            const attemptIdleTimeout = customRetryConfig?.idleTimeoutMs || 35000;
+            const attemptRetryConfig = {
+                ...effectiveRetryConfig,
+                timeout: attemptHeaderTimeout,
+                keepAbortSignalAfterHeaders: useStreaming
+            };
+
+            // If no keys are immediately ready, check if all keys are in a short cooldown we can wait out
+            if (keysToTry.length === 0) {
+                const all = cachedGeminiKeys || [];
+                let minWait = Infinity;
+                for (const k of all) {
+                    const st = getKeyState(getKeyStateId(k));
+                    if (st.disabledUntil && nowMs() < st.disabledUntil) continue;
+                    const waitGlobal = (st.cooldownUntil || 0) - nowMs();
+                    const waitModel = (st.modelCooldowns?.[model] || 0) - nowMs();
+                    const wait = Math.max(waitGlobal, waitModel);
+                    if (wait > 0 && wait < minWait) minWait = wait;
+                }
+                if (Number.isFinite(minWait) && minWait > 0 && minWait <= 8000) {
+                    console.log(`⏳ [AI] Waiting ${Math.ceil(minWait)}ms for key cooldown on ${model}...`);
+                    await sleepAbortable(minWait, customRetryConfig?.signal);
+                    keysToTry = getOrderedKeys(cachedGeminiKeys, model, {
+                        preferStickyKey,
+                        deprioritizeStateIds: timedOutKeyIds
+                    });
+                }
+            }
+
+            // If still no keys available for this model, fall back to the next model in modelsToTry
+            if (keysToTry.length === 0) {
+                try {
+                    if (!noKeyNotes.some(n => n.model === model)) {
+                        noKeyNotes.push({ model, ...describeNoUsableKey(model) });
+                    }
+                } catch {}
+                continue;
+            }
+
+            // Try each key for this model
+            for (let keyIdx = 0; keyIdx < keysToTry.length; keyIdx++) {
                 if (customRetryConfig?.signal?.aborted) {
                     throw new DOMException('Aborted', 'AbortError');
                 }
-                keysToTry = getOrderedKeys(cachedGeminiKeys, model, { preferStickyKey });
-            }
-        }
+                const keyObj = keysToTry[keyIdx];
+                const st = getKeyState(getKeyStateId(keyObj));
+                const nowTry = nowMs();
+                if (st.disabledUntil && nowTry < st.disabledUntil) continue;
+                if (st.modelCooldowns && st.modelCooldowns[model] && nowTry < st.modelCooldowns[model]) continue;
 
-        // If still no keys available for this model, fall back to the next model in modelsToTry
-        if (keysToTry.length === 0) {
-            try { noKeyNotes.push({ model, ...describeNoUsableKey(model) }); } catch {}
-            continue;
-        }
-
-        // Try each key for this model
-        for (let keyIdx = 0; keyIdx < keysToTry.length; keyIdx++) {
-            if (customRetryConfig?.signal?.aborted) {
-                throw new DOMException('Aborted', 'AbortError');
-            }
-            const keyObj = keysToTry[keyIdx];
-            const st = getKeyState(getKeyStateId(keyObj));
-            const nowTry = nowMs();
-            if (st.disabledUntil && nowTry < st.disabledUntil) continue;
-            if (st.modelCooldowns && st.modelCooldowns[model] && nowTry < st.modelCooldowns[model]) continue;
-
-            // Pace rapid sequential requests on the same key instead of dropping the key
-            if (st.cooldownUntil && nowTry < st.cooldownUntil) {
-                const waitMs = st.cooldownUntil - nowTry;
-                if (waitMs > 0 && waitMs <= 2500) {
-                    await new Promise(r => setTimeout(r, waitMs));
-                    if (customRetryConfig?.signal?.aborted) {
-                        throw new DOMException('Aborted', 'AbortError');
-                    }
-                } else {
-                    continue;
-                }
-            }
-
-            const releaseLease = acquireKeyLease(keyObj);
-
-            try {
-                const apiVersion = model.includes('-exp') ? 'v1alpha' : 'v1beta';
-                // کلید در هدر می‌رود (نه در آدرس) تا در لاگ کنسول/شبکه/تاریخچه‌ی مرورگر دیده نشود.
-                const endpoint = useStreaming
-                    ? `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:streamGenerateContent?alt=sse`
-                    : `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent`;
-                
-                let finalGenerationConfig = { ...generationConfig };
-                // Top-level systemInstruction is sent outside generationConfig per Gemini REST API spec
-                delete finalGenerationConfig.systemInstruction;
-                // Registry-driven sampling & thinking configuration (zero hardcoded per-model regexes)
-                const modelCfg = getModelConfig(model);
-                const shouldStripSampling = modelCfg ? !!modelCfg.stripSamplingParams : /^gemini-[3-9]/i.test(model);
-                if (shouldStripSampling) {
-                    for (const k of ['temperature', 'topP', 'topK', 'top_p', 'top_k']) delete finalGenerationConfig[k];
-                    if (!finalGenerationConfig.thinkingConfig) {
-                        const resolvedThinking = resolveModelThinkingConfig(model, intent, customRetryConfig?.thinkingLevel);
-                        if (resolvedThinking) finalGenerationConfig.thinkingConfig = resolvedThinking;
-                    }
-                }
-                let effectiveHistory = history;
-                const requestPayload = { contents: effectiveHistory, generationConfig: finalGenerationConfig };
-                if (model.includes('thinking')) {
-                    delete finalGenerationConfig.response_mime_type;
-                    delete finalGenerationConfig.responseSchema;
-                    if (normalizedSystemInstruction) {
-                        const sysText = normalizedSystemInstruction.parts.map(p => p?.text || '').filter(Boolean).join('\n\n');
-                        if (sysText && Array.isArray(history) && history.length > 0) {
-                            effectiveHistory = history.map((msg, idx) => {
-                                if (idx !== 0) return msg;
-                                const firstParts = Array.isArray(msg?.parts) ? msg.parts : [];
-                                return { ...msg, parts: [{ text: sysText }, ...firstParts] };
-                            });
-                            requestPayload.contents = effectiveHistory;
-                        }
-                    }
-                } else if (normalizedSystemInstruction) {
-                    requestPayload.systemInstruction = normalizedSystemInstruction;
-                }
-
-                const streamAbortController = useStreaming ? new AbortController() : null;
-                let onStreamExternalAbort = null;
-                if (streamAbortController && customRetryConfig?.signal) {
-                    onStreamExternalAbort = () => streamAbortController.abort();
-                    if (customRetryConfig.signal.aborted) {
-                        streamAbortController.abort();
+                // Pace rapid sequential requests on the same key instead of dropping the key
+                if (st.cooldownUntil && nowTry < st.cooldownUntil) {
+                    const waitMs = st.cooldownUntil - nowTry;
+                    if (waitMs > 0 && waitMs <= 2500) {
+                        await sleepAbortable(waitMs, customRetryConfig?.signal);
                     } else {
-                        customRetryConfig.signal.addEventListener('abort', onStreamExternalAbort, { once: true });
+                        continue;
                     }
                 }
 
-                let result;
+                const releaseLease = acquireKeyLease(keyObj);
+                let sentIncludeThoughts = false;
+
                 try {
-                    const response = await fetchWithRetry(endpoint, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyObj.value },
-                        body: JSON.stringify(requestPayload),
-                        signal: streamAbortController ? streamAbortController.signal : customRetryConfig?.signal
-                    }, effectiveRetryConfig);
-
-                    result = useStreaming
-                        ? await readGeminiSSEStream(response, {
-                            idleTimeoutMs: customRetryConfig?.idleTimeoutMs || 35000,
-                            maxDurationMs: customRetryConfig?.maxDurationMs || 180000,
-                            signal: customRetryConfig?.signal,
-                            abortController: streamAbortController
-                        })
-                        : await response.json();
-                } finally {
-                    if (onStreamExternalAbort && customRetryConfig?.signal) {
-                        try { customRetryConfig.signal.removeEventListener('abort', onStreamExternalAbort); } catch {}
+                    const apiVersion = model.includes('-exp') ? 'v1alpha' : 'v1beta';
+                    // کلید در هدر می‌رود (نه در آدرس) تا در لاگ کنسول/شبکه/تاریخچه‌ی مرورگر دیده نشود.
+                    const endpoint = useStreaming
+                        ? `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:streamGenerateContent?alt=sse`
+                        : `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent`;
+                    
+                    let finalGenerationConfig = { ...generationConfig };
+                    // Top-level systemInstruction is sent outside generationConfig per Gemini REST API spec
+                    delete finalGenerationConfig.systemInstruction;
+                    // Registry-driven sampling & thinking configuration (zero hardcoded per-model regexes)
+                    const modelCfg = getModelConfig(model);
+                    const shouldStripSampling = modelCfg ? !!modelCfg.stripSamplingParams : /^gemini-[3-9]/i.test(model);
+                    if (shouldStripSampling) {
+                        for (const k of ['temperature', 'topP', 'topK', 'top_p', 'top_k']) delete finalGenerationConfig[k];
+                        if (!finalGenerationConfig.thinkingConfig) {
+                            // Round 1 uses full registry thinking ('medium' for strong). Only after an all-model
+                            // overload/timeout round (or a retry after timeout) step down to 'low' on the SAME strong models.
+                            const effectiveThinkingLevel = customRetryConfig?.thinkingLevel || (
+                                (intent === 'strong' && (isRecoveryRound || timeoutCountForModel > 0)) ? 'low' : null
+                            );
+                            const wantIncludeThoughts = useStreaming && !modelsRejectingIncludeThoughts.has(model);
+                            const resolvedThinking = resolveModelThinkingConfig(model, intent, effectiveThinkingLevel, {
+                                includeThoughts: wantIncludeThoughts
+                            });
+                            if (resolvedThinking) finalGenerationConfig.thinkingConfig = resolvedThinking;
+                        }
                     }
-                }
-                const text = extractResponseText(result);
-                
-                if (text) {
-                    const fallbackFrom = triedModels.length > 0 && triedModels[0] !== model ? triedModels[0] : null;
-                    const rawText = (text ?? '').toString();
-                    const cleanedText = rawText.replace(/```json|```/gi, '').trim();
-                    const wantsJson = (generationConfig?.response_mime_type || '').toString().toLowerCase().includes('json');
-                    const looksLikeJson = cleanedText.startsWith('{') || cleanedText.startsWith('[') || /```json/i.test(rawText);
-
-                    let parsedJson = null;
-                    if (wantsJson || looksLikeJson) {
-                        const candidates = [];
-
-                        if (cleanedText) {
-                            candidates.push(cleanedText);
-
-                            const firstBrace = cleanedText.indexOf('{');
-                            const lastBrace = cleanedText.lastIndexOf('}');
-                            if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-                                candidates.push(cleanedText.substring(firstBrace, lastBrace + 1));
-                            }
-
-                            const firstBracket = cleanedText.indexOf('[');
-                            const lastBracket = cleanedText.lastIndexOf(']');
-                            if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
-                                candidates.push(cleanedText.substring(firstBracket, lastBracket + 1));
+                    sentIncludeThoughts = Boolean(finalGenerationConfig.thinkingConfig?.includeThoughts);
+                    let effectiveHistory = history;
+                    const requestPayload = { contents: effectiveHistory, generationConfig: finalGenerationConfig };
+                    if (model.includes('thinking')) {
+                        delete finalGenerationConfig.response_mime_type;
+                        delete finalGenerationConfig.responseSchema;
+                        if (normalizedSystemInstruction) {
+                            const sysText = normalizedSystemInstruction.parts.map(p => p?.text || '').filter(Boolean).join('\n\n');
+                            if (sysText && Array.isArray(history) && history.length > 0) {
+                                effectiveHistory = history.map((msg, idx) => {
+                                    if (idx !== 0) return msg;
+                                    const firstParts = Array.isArray(msg?.parts) ? msg.parts : [];
+                                    return { ...msg, parts: [{ text: sysText }, ...firstParts] };
+                                });
+                                requestPayload.contents = effectiveHistory;
                             }
                         }
+                    } else if (normalizedSystemInstruction) {
+                        requestPayload.systemInstruction = normalizedSystemInstruction;
+                    }
 
-                        for (const c of candidates) {
-                            try {
-                                parsedJson = JSON.parse(c);
-                                break;
-                            } catch (e) {
+                    const streamAbortController = useStreaming ? new AbortController() : null;
+                    let onStreamExternalAbort = null;
+                    if (streamAbortController && customRetryConfig?.signal) {
+                        onStreamExternalAbort = () => streamAbortController.abort();
+                        if (customRetryConfig.signal.aborted) {
+                            streamAbortController.abort();
+                        } else {
+                            customRetryConfig.signal.addEventListener('abort', onStreamExternalAbort, { once: true });
+                        }
+                    }
+
+                    let result;
+                    try {
+                        const response = await fetchWithRetry(endpoint, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyObj.value },
+                            body: JSON.stringify(requestPayload),
+                            signal: streamAbortController ? streamAbortController.signal : customRetryConfig?.signal
+                        }, attemptRetryConfig);
+
+                        result = useStreaming
+                            ? await readGeminiSSEStream(response, {
+                                firstChunkTimeoutMs: attemptFirstChunkTimeout,
+                                idleTimeoutMs: attemptIdleTimeout,
+                                maxDurationMs: customRetryConfig?.maxDurationMs || 180000,
+                                signal: customRetryConfig?.signal,
+                                abortController: streamAbortController
+                            })
+                            : await response.json();
+                    } finally {
+                        if (onStreamExternalAbort && customRetryConfig?.signal) {
+                            try { customRetryConfig.signal.removeEventListener('abort', onStreamExternalAbort); } catch {}
+                        }
+                    }
+                    const text = extractResponseText(result);
+                    
+                    if (text) {
+                        const fallbackFrom = triedModels.length > 0 && triedModels[0] !== model ? triedModels[0] : null;
+                        const rawText = (text ?? '').toString();
+                        const cleanedText = rawText.replace(/```json|```/gi, '').trim();
+                        const wantsJson = (generationConfig?.response_mime_type || '').toString().toLowerCase().includes('json');
+                        const looksLikeJson = cleanedText.startsWith('{') || cleanedText.startsWith('[') || /```json/i.test(rawText);
+
+                        let parsedJson = null;
+                        if (wantsJson || looksLikeJson) {
+                            const candidates = [];
+
+                            if (cleanedText) {
+                                candidates.push(cleanedText);
+
+                                const firstBrace = cleanedText.indexOf('{');
+                                const lastBrace = cleanedText.lastIndexOf('}');
+                                if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+                                    candidates.push(cleanedText.substring(firstBrace, lastBrace + 1));
+                                }
+
+                                const firstBracket = cleanedText.indexOf('[');
+                                const lastBracket = cleanedText.lastIndexOf(']');
+                                if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
+                                    candidates.push(cleanedText.substring(firstBracket, lastBracket + 1));
+                                }
+                            }
+
+                            for (const c of candidates) {
                                 try {
-                                    parsedJson = JSON.parse(c.replace(/,\s*([}\]])/g, '$1'));
+                                    parsedJson = JSON.parse(c);
                                     break;
-                                } catch (e2) {}
+                                } catch (e) {
+                                    try {
+                                        parsedJson = JSON.parse(c.replace(/,\s*([}\]])/g, '$1'));
+                                        break;
+                                    } catch (e2) {}
+                                }
+                            }
+
+                            if (wantsJson && !(parsedJson && typeof parsedJson === 'object')) {
+                                // پاسخ JSON ناقص/خراب است → به مدل بعدی Failover کن و به‌عنوان موفقیت ثبت نکن
+                                console.warn(`[AI Warning] Malformed/truncated JSON from ${model}, failing over to next model.`);
+                                lastError = new Error('پاسخ JSON نامعتبر یا ناقص از مدل دریافت شد');
+                                releaseLease();
+                                break;
                             }
                         }
 
-                        if (wantsJson && !(parsedJson && typeof parsedJson === 'object')) {
-                            // پاسخ JSON ناقص/خراب است → به مدل بعدی Failover کن و به‌عنوان موفقیت ثبت نکن
-                            console.warn(`[AI Warning] Malformed/truncated JSON from ${model}, failing over to next model.`);
-                            lastError = new Error('پاسخ JSON نامعتبر یا ناقص از مدل دریافت شد');
-                            releaseLease();
-                            break;
+                        // Log success and token usage ONLY after response/JSON validation succeeds
+                        const usage = extractTokenUsage(result);
+                        window.logApiKeyUsage?.(keyObj.id, true, usage, { statusCode: 200 });
+                        markKeySuccess(keyObj, model);
+                        try {
+                            const ms = getModelState(model);
+                            ms.failCount = 0;
+                            delete ms.cooldownUntil;
+                            persistModelRuntimeState();
+                        } catch {}
+                        releaseLease();
+                        const cacheTag = usage.cachedTokens > 0 ? ` | Cached: ${usage.cachedTokens}` : '';
+                        const roundTag = isRecoveryRound ? ` | Recovery R${round}` : '';
+                        console.log(`✅ ${model} | Key: ${keyObj.id} | Tokens: ${usage.totalTokens}${cacheTag}${roundTag}`);
+
+                        if (parsedJson && typeof parsedJson === 'object') {
+                            parsedJson.usedModel = model;
+                            parsedJson.triedModels = triedModels;
+                            if (fallbackFrom) parsedJson.fallbackFrom = fallbackFrom;
+                            return parsedJson;
                         }
+
+                        // Return as enhanced string (non-JSON text response)
+                        const strObj = new String(rawText);
+                        strObj.usedModel = model;
+                        strObj.triedModels = triedModels;
+                        if (fallbackFrom) strObj.fallbackFrom = fallbackFrom;
+                        return strObj;
                     }
 
-                    // Log success and token usage ONLY after response/JSON validation succeeds
-                    const usage = extractTokenUsage(result);
-                    window.logApiKeyUsage?.(keyObj.id, true, usage, { statusCode: 200 });
-                    markKeySuccess(keyObj, model);
-                    try {
-                        const ms = getModelState(model);
-                        ms.failCount = 0;
-                        delete ms.cooldownUntil;
-                        persistModelRuntimeState();
-                    } catch {}
+                    // If text is empty or null (e.g. finishReason MAX_TOKENS or SAFETY)
+                    const candidate = result?.candidates?.[0];
+                    const finishReason = candidate?.finishReason || result?.promptFeedback?.blockReason;
+                    console.warn(`[AI Warning] Empty response text from ${model}. Finish reason:`, finishReason);
+                    lastError = new Error(finishReason ? `پاسخ توسط مدل مسدود یا متوقف شد (${finishReason})` : 'پاسخ دریافتی خالی بود');
                     releaseLease();
-                    const cacheTag = usage.cachedTokens > 0 ? ` | Cached: ${usage.cachedTokens}` : '';
-                    console.log(`✅ ${model} | Key: ${keyObj.id} | Tokens: ${usage.totalTokens}${cacheTag}`);
-
-                    if (parsedJson && typeof parsedJson === 'object') {
-                        parsedJson.usedModel = model;
-                        parsedJson.triedModels = triedModels;
-                        if (fallbackFrom) parsedJson.fallbackFrom = fallbackFrom;
-                        return parsedJson;
+                    if (finishReason === 'MAX_TOKENS' || finishReason === 'SAFETY' || finishReason === 'RECITATION') {
+                        break;
                     }
-
-                    // Return as enhanced string (non-JSON text response)
-                    const strObj = new String(rawText);
-                    strObj.usedModel = model;
-                    strObj.triedModels = triedModels;
-                    if (fallbackFrom) strObj.fallbackFrom = fallbackFrom;
-                    return strObj;
-                }
-
-                // If text is empty or null (e.g. finishReason MAX_TOKENS or SAFETY)
-                const candidate = result?.candidates?.[0];
-                const finishReason = candidate?.finishReason || result?.promptFeedback?.blockReason;
-                console.warn(`[AI Warning] Empty response text from ${model}. Finish reason:`, finishReason);
-                lastError = new Error(finishReason ? `پاسخ توسط مدل مسدود یا متوقف شد (${finishReason})` : 'پاسخ دریافتی خالی بود');
-                releaseLease();
-                if (finishReason === 'MAX_TOKENS' || finishReason === 'SAFETY' || finishReason === 'RECITATION') {
-                    break;
-                }
-            } catch (error) {
-                const info = classifyGeminiError(error);
-                if (info.type === 'abort') {
-                    releaseLease();
-                    throw error;
-                }
-                if (info.type !== 'model_not_found') {
-                    window.logApiKeyUsage?.(keyObj.id, false, { promptTokens: 0, candidatesTokens: 0, totalTokens: 0 }, { errorType: info.type, statusCode: info.statusCode });
-                    markKeyFailure(keyObj, { ...info, model, message: (error?.message || '').toString() });
-                }
-                releaseLease();
-                lastError = error;
-
-                if (info.type === 'network') {
-                    // مشکل از شبکه‌ی خودِ کاربر است؛ مدل دیگر/کلید دیگر کمکی نمی‌کند و مدل نباید خنک شود.
-                    networkTrouble = true;
-                    abortModelEarly = true;
-                    break;
-                }
-
-                const __is503 = info.type === 'server' && Number(info.statusCode) === 503;
-                if (__is503) {
-                    overloadAttempts++;
-                    if (!overloadModels.includes(model)) overloadModels.push(model);
-                }
-                if (info.type === 'server') {
-                    transientFailCountForModel++;
-                    // When another fallback model is available, fail over immediately on 503 (Google capacity
-                    // overload) instead of sleeping and retrying the same overloaded model. Keep multi-attempt
-                    // backoff only when no fallback model remains (last model or user-pinned single model).
-                    const maxAttempts = __is503
-                        ? (hasFallbackModel ? 1 : (isForegroundRequest ? 3 : 2))
-                        : 1;
-                    if (__is503 && transientFailCountForModel < maxAttempts) {
-                        const backoff = hasFallbackModel
-                            ? (850 + Math.floor(Math.random() * 350))
-                            : (1000 * Math.pow(1.6, transientFailCountForModel - 1) + Math.floor(Math.random() * 400));
-                        console.warn(`⏳ ${model}: ۵۰۳ (ظرفیتِ سمتِ گوگل) — تلاشِ مجدد ${transientFailCountForModel}/${maxAttempts - 1} بعد از ${Math.round(backoff)}ms`);
-                        await new Promise(r => setTimeout(r, backoff));
-                        if (customRetryConfig?.signal?.aborted) {
-                            throw new DOMException('Aborted', 'AbortError');
-                        }
-                        if (keyIdx === keysToTry.length - 1) keyIdx--;   // آخرین/تنها کلید: دوباره همان کلید
+                } catch (error) {
+                    const info = classifyGeminiError(error);
+                    if (info.type === 'abort') {
+                        releaseLease();
+                        throw error;
+                    }
+                    // Defensive compatibility guard: if a model rejects includeThoughts in thinkingConfig
+                    // with HTTP 400, remember it for this session and immediately retry once without it.
+                    if (
+                        info.type === 'http' &&
+                        info.statusCode === 400 &&
+                        sentIncludeThoughts &&
+                        /includethoughts|include_thoughts|thinkingconfig|thinking_config/i.test(String(error?.message || ''))
+                    ) {
+                        modelsRejectingIncludeThoughts.add(model);
+                        console.warn(`⚠️ ${model}: rejected includeThoughts in thinkingConfig; retrying once without it.`);
+                        releaseLease();
+                        keyIdx--;
                         continue;
                     }
-                    abortModelEarly = true;
-                    break;
-                }
-                if (info.type === 'timeout') {
-                    timeoutCountForModel++;
-                    // In Auto mode, do not waste another full timeout on a second key for the same stalled model.
-                    if (!hasFallbackModel && timeoutCountForModel < 2 && keyIdx < keysToTry.length - 1) {
-                        console.warn(`⏱️ ${model}: timeout after ${effectiveRetryConfig.timeout}ms on ${keyObj.id}, trying next key`);
+                    if (info.type !== 'model_not_found') {
+                        window.logApiKeyUsage?.(keyObj.id, false, { promptTokens: 0, candidatesTokens: 0, totalTokens: 0 }, { errorType: info.type, statusCode: info.statusCode });
+                        markKeyFailure(keyObj, { ...info, model, message: (error?.message || '').toString() });
+                    }
+                    releaseLease();
+                    lastError = error;
+
+                    if (info.type === 'network') {
+                        // مشکل از شبکه‌ی خودِ کاربر است؛ مدل دیگر/کلید دیگر کمکی نمی‌کند و مدل نباید خنک شود.
+                        networkTrouble = true;
+                        roundNetworkTrouble = true;
+                        abortModelEarly = true;
+                        break;
+                    }
+
+                    const __is503 = info.type === 'server' && Number(info.statusCode) === 503;
+                    if (__is503) {
+                        overloadAttempts++;
+                        roundHadTransientOverload = true;
+                        if (!overloadModels.includes(model)) overloadModels.push(model);
+                    }
+                    if (info.type === 'server') {
+                        transientFailCountForModel++;
+                        const elapsedNow = nowMs() - callStartedAt;
+                        const hasNextRecoveryRound = canMultiRoundRecover && round < maxRounds && (
+                            round === 1
+                                ? elapsedNow < 60000
+                                : (!roundHadTimeout && elapsedNow < 25000)
+                        );
+                        // When another fallback model or a higher-priority recovery round remains, fail over
+                        // immediately on 503 instead of spending retries on a single overloaded model.
+                        const maxAttempts = __is503
+                            ? ((hasFallbackModel || hasNextRecoveryRound) ? 1 : (isForegroundRequest ? (modelsToTry.length === 1 ? 3 : 2) : 2))
+                            : 1;
+                        if (__is503 && transientFailCountForModel < maxAttempts) {
+                            const backoff = (hasFallbackModel || hasNextRecoveryRound)
+                                ? (850 + Math.floor(Math.random() * 350))
+                                : (1000 * Math.pow(1.6, transientFailCountForModel - 1) + Math.floor(Math.random() * 400));
+                            console.warn(`⏳ ${model}: ۵۰۳ (ظرفیتِ سمتِ گوگل) — تلاشِ مجدد ${transientFailCountForModel}/${maxAttempts - 1} بعد از ${Math.round(backoff)}ms`);
+                            await sleepAbortable(backoff, customRetryConfig?.signal);
+                            if (keyIdx === keysToTry.length - 1) keyIdx--;   // آخرین/تنها کلید: دوباره همان کلید
+                            continue;
+                        }
+                        abortModelEarly = true;
+                        break;
+                    }
+                    if (info.type === 'timeout') {
+                        timeoutCountForModel++;
+                        roundHadTimeout = true;
+                        timedOutKeyIds.add(getKeyStateId(keyObj));
+                        const tPhase = error?.timeoutPhase || 'headers';
+                        const tMs = error?.timeoutMs || attemptHeaderTimeout;
+                        const hasNextRecoveryRound = canMultiRoundRecover && round < maxRounds && round === 1 && (nowMs() - callStartedAt) < 60000;
+                        // In Auto mode, do not waste another full timeout on a second key while other models or
+                        // a recovery round remain. Only retry a second key on the last model of the final round.
+                        if (!hasFallbackModel && !hasNextRecoveryRound && timeoutCountForModel < 2 && keyIdx < keysToTry.length - 1) {
+                            console.warn(`⏱️ ${model}: timeout (${tPhase}, ${tMs}ms) on ${keyObj.id}, trying next key`);
+                            continue;
+                        }
+                        console.warn(`⏱️ ${model}: timeout (${tPhase}, ${tMs}ms), trying next model`);
+                        abortModelEarly = true;
+                        break;
+                    }
+
+                    if (info.type === 'model_not_found') {
+                        // ۴۰۴ فقط برای «همین کلید و همین مدل» است (گوگل دسترسی مدل‌ها را به‌ازای پروژه محدود کرده).
+                        console.warn(`🚨 ${model} برای کلید ${keyObj.id} در دسترس نیست (۴۰۴)؛ فقط همین جفتِ (کلید، مدل) کنار گذاشته شد.`);
+                        try {
+                            const kst = getKeyState(getKeyStateId(keyObj));
+                            kst.modelCooldowns = { ...(kst.modelCooldowns || {}), [model]: nowMs() + 6 * 60 * 60 * 1000 };
+                            persistKeyRuntimeState();
+                        } catch {}
                         continue;
                     }
-                    console.warn(`⏱️ ${model}: timeout after ${effectiveRetryConfig.timeout}ms, trying next model`);
-                    abortModelEarly = true;
-                    break;
-                }
-
-                if (info.type === 'model_not_found') {
-                    // ۴۰۴ فقط برای «همین کلید و همین مدل» است (گوگل دسترسی مدل‌ها را به‌ازای پروژه محدود کرده).
-                    console.warn(`🚨 ${model} برای کلید ${keyObj.id} در دسترس نیست (۴۰۴)؛ فقط همین جفتِ (کلید، مدل) کنار گذاشته شد.`);
-                    try {
-                        const kst = getKeyState(getKeyStateId(keyObj));
-                        kst.modelCooldowns = { ...(kst.modelCooldowns || {}), [model]: nowMs() + 6 * 60 * 60 * 1000 };
-                        persistKeyRuntimeState();
-                    } catch {}
-                    continue;
                 }
             }
+
+            if (networkTrouble) {
+                console.warn(`🌐 ${model}: خطای شبکه (قطع/تغییر اینترنت)؛ مدل خنک نشد و مدل بعدی هم امتحان نمی‌شود.`);
+                break;
+            }
+
+            if (abortModelEarly) {
+                console.warn(`⚠️ ${model}: transient failure or overload detected, falling back to next model`);
+                recordTransientModelCooldown(model);
+                continue;
+            }
+            
+            // All keys failed for this model, try next
+            console.warn(`⚠️ ${model}: all keys failed, trying next model`);
         }
 
-        if (networkTrouble) {
-            console.warn(`🌐 ${model}: خطای شبکه (قطع/تغییر اینترنت)؛ مدل خنک نشد و مدل بعدی هم امتحان نمی‌شود.`);
+        if (roundNetworkTrouble) {
             break;
         }
 
-        if (abortModelEarly) {
-            console.warn(`⚠️ ${model}: transient failure or overload detected, falling back to next model`);
-            try {
-                const ms = getModelState(model);
-                ms.failCount = (ms.failCount || 0) + 1;
-                const delay = isForegroundRequest
-                    ? Math.min(30 * 1000, 20000 * Math.pow(1.25, Math.min(2, (ms.failCount || 1) - 1)))
-                    : Math.min(45 * 1000, 15000 * Math.pow(1.5, Math.min(3, (ms.failCount || 1) - 1)));
-                ms.cooldownUntil = nowMs() + delay;
-                persistModelRuntimeState();
-            } catch {}
-            continue;
+        if (round < maxRounds) {
+            const elapsed = nowMs() - callStartedAt;
+            const allowNextRound = (round === 1)
+                ? ((roundHadTransientOverload || roundHadTimeout) && elapsed < 60000)
+                : (!roundHadTimeout && roundHadTransientOverload && elapsed < 25000);
+            if (!allowNextRound) break;
+
+            const recoveryDelay = typeof customRetryConfig?.recoveryDelayMs === 'number'
+                ? customRetryConfig.recoveryDelayMs
+                : (round === 1
+                    ? (2500 + Math.floor(Math.random() * 1000))
+                    : (4000 + Math.floor(Math.random() * 1500)));
+            console.warn(`🔄 [AI] همه‌ی مدل‌های قوی در دور ${round} با شلوغی/تایم‌اوت روبه‌رو شدند — تلاش مجدد در دور ${round + 1}/${maxRounds} (thinking: low) بعد از ${Math.round(recoveryDelay)}ms`);
+            await sleepAbortable(recoveryDelay, customRetryConfig?.signal);
         }
-        
-        // All keys failed for this model, try next
-        console.warn(`⚠️ ${model}: all keys failed, trying next model`);
     }
 
     // All models and keys failed

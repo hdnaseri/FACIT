@@ -1,5 +1,5 @@
 
-const CACHE_NAME = 'facit-cache-v15.0.16';
+const CACHE_NAME = 'facit-cache-v15.0.18';
 const PERSISTENT_CACHE_PREFIXES = ['facit-pronunciation-audio-'];
 const DEBUG = false;
 const URLS_TO_CACHE = [
@@ -53,18 +53,11 @@ self.addEventListener('install', event => {
 // Cache and return requests
 self.addEventListener('fetch', event => {
   const req = event.request;
+  // Never intercept non-GET requests (Gemini SSE streams, Firestore commits, TTS POSTs, etc.).
+  // Returning without event.respondWith lets the browser execute them natively with zero SW interference.
+  if (req.method !== 'GET') return;
+
   const url = req.url;
-  if (req.method !== 'GET') {
-    event.respondWith(fetch(req));
-    return;
-  }
-  const pathName = (() => {
-    try {
-      return new URL(url).pathname;
-    } catch {
-      return '';
-    }
-  })();
   const isSameOrigin = (() => {
     try {
       return new URL(url).origin === self.location.origin;
@@ -75,23 +68,22 @@ self.addEventListener('fetch', event => {
 
   if (!isSameOrigin) return;
 
+  const pathName = (() => {
+    try {
+      return new URL(url).pathname;
+    } catch {
+      return '';
+    }
+  })();
+
   // Never cache version.json or sw.js; they control update logic.
-  if (isSameOrigin && (pathName === '/version.json' || pathName === '/sw.js')) {
+  if (pathName === '/version.json' || pathName === '/sw.js') {
     event.respondWith(fetch(req));
     return;
   }
 
-  // Never cache Firebase/Google API calls (auth tokens, firestore, etc.)
-  if (
-    url.includes('firestore.googleapis.com') ||
-    url.includes('identitytoolkit.googleapis.com') ||
-    url.includes('securetoken.googleapis.com') ||
-    url.includes('firebaseinstallations.googleapis.com') ||
-    url.includes('/__/')
-  ) {
-    event.respondWith(fetch(req));
-    return;
-  }
+  // Never cache Firebase reserved paths (auth helpers, etc.)
+  if (url.includes('/__/')) return;
 
   // Cache-first with background refresh for FontAwesome assets
   if (url.includes('fontawesome') || url.includes('font-awesome')) {

@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.16"></script>
+    <script src="api-utils-v2.js?v=15.0.18"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.16';
+        const APP_VERSION = '15.0.18';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -5997,10 +5997,24 @@ let __lastKnownWordUpdateDerivedResult = null;
             try { renderWordUpdateSettingsSection(); } catch (e) {}
         }
 
+        function isForegroundAiBusy() {
+            return (Number(autoWordUpdateState?.activeForegroundAiRequests) || 0) > 0;
+        }
+
         function notifyForegroundAiRequestFinished() {
             autoWordUpdateState.activeForegroundAiRequests = Math.max(0, (Number(autoWordUpdateState.activeForegroundAiRequests) || 0) - 1);
             if (autoWordUpdateState.activeForegroundAiRequests === 0) {
                 scheduleAutoWordUpdateRun(1500, 'foreground-ai-finished');
+                try {
+                    if (pronSync?.queue?.length && !pronSync.running) {
+                        schedulePronunciationWorkerResume(1500);
+                    }
+                } catch (e) {}
+                try {
+                    if (pronCloud?.uploadQueue?.length && pronCloud.enabled && !pronCloud.uploading) {
+                        schedulePronunciationCloudUpload(2500);
+                    }
+                } catch (e) {}
             }
         }
 
@@ -9844,7 +9858,7 @@ Return ONLY a single valid JSON object matching the schema in Section 6.
   2) a visible morphology table (\`nounForms\`, \`verbConjugations\`, \`verbConjugations.usageVariants\`, \`adjectiveForms\`, \`verbConjugations.presentPassive\`), OR
   3) for a multi-word verb+preposition pattern (Bucket C), via \`searchedTerm\` + \`verbPrepositionPatterns\` + \`collocations\` + at least one \`examples.original\` sentence.
   Never fabricate a fake root or table just to satisfy this rule.
-- **TRUE HOMOGRAPHS — NEVER MERGE UNRELATED LEXEMES:** If "{term}" is spelled identically to another {language} word from a completely separate root/etymology, analyze ONLY the single sense matching the searched term/context (or the hint at the end, if given). Never pull an unrelated homograph's meaning, tables, or examples into this entry.
+- **TRUE HOMOGRAPHS — NEVER MERGE UNRELATED LEXEMES:** If "{term}" is spelled identically to another {language} word from a completely separate root/etymology, analyze ONLY the single sense matching the searched term/context (or the homograph disambiguation hint in the user message, if given). Never pull an unrelated homograph's meaning, tables, or examples into this entry.
   - A shared root syllable does NOT prove regular derivation: e.g. Danish adverb "overhovedet" (at all, from German *überhaupt*) vs. noun "et overhoved" (definite "overhovedet" = chief) are unrelated homographs — never attach the noun's declension to the adverb or vice versa.
   - Same-spelled cross-POS pairs can also be independent dictionary entries: e.g. adverb "blot" (merely/only) is invariable and separate from adjective "blot/blotte/blottere/blottest" (mere/sheer) and verb "at blotte" (to expose) — never pull a cross-referenced/"see also" lexeme's declension or conjugation table into a different lexeme's entry.
 - **ABSOLUTE RULE — SPACED VERB + PARTICLE BELONGS ONLY TO THE SIMPLE VERB (NEVER THE PREFIXED VERB):**
@@ -9854,28 +9868,28 @@ Return ONLY a single valid JSON object matching the schema in Section 6.
   - \`verbConjugations.usageVariants[].type = "separable"\` is FORBIDDEN — ONLY \`"reflexive"\` is allowed.
 
 ════════════════════════════════════════════════════════════════════
-2. MULTI-WORD CLASSIFICATION (CHECK 0 — RUN FIRST IF "{term}" IS MULTI-WORD)
+2. MULTI-WORD CLASSIFICATION (CHECK 0 — RUN FIRST IF MULTI-WORD)
 ════════════════════════════════════════════════════════════════════
 Ignore leading markers ("at", "en", "et", "to", "a", "an"). If "{term}" is still multi-word, classify into EXACTLY ONE bucket using the **MANDATORY WORD-COUNT OVERRIDE**:
-Count ALL extra words after the base verb — including particles, prepositions, AND fused adjectives or nouns ("svært"/"let"/"travlt" in "have svært ved"/"have let ved"/"have travlt med", "øje" in "holde øje med", "grin" in "gøre grin med", "grundlag"/"ramme"/"billede" in "danne grundlag for"/"danne ramme om"/"danne sig et billede af"). Any phrase starting with a verb (in any tense, e.g. "har"/"er"/"gør") is Bucket A, B, or C — NEVER Bucket D.
+Count ALL extra words after the base verb — including particles, prepositions, AND fused adjectives or nouns ("svært"/"let"/"travlt" in "have svært ved"/"have let ved"/"have travlt med", "øje" in "holde øje med", "grin" in "gøre grin med", "grundlag"/"ramme"/"billede" in "danne grundlag for"/"danne ramme om"/"danne sig et billede af"). Any phrase starting with a verb (in any tense, e.g. "har"/"er"/"gør") is Bucket A, B, or C — NEVER Bucket D. **Count Exceptions:** Reflexive \`"sig"\` does NOT add to the extra-word count, and a fixed two-word compound preposition (\`"ud fra"\`, \`"over for"\`, \`"op ad"\`, \`"ned ad"\`, \`"uden om"\`, \`"frem for"\`) counts as ONE preposition — so \`"at forholde sig til"\`, \`"at forsikre sig mod"\`, and \`"at bedømme ud fra"\` are Bucket C, NOT Bucket B.
 
 - **BUCKET A — Reflexive Variant ONLY (\`<verb> sig\`, e.g. "at klare sig"):**
   - \`partOfSpeech\`: \`"فعل"\`; \`analysisOf\`/\`baseForm\`: simple infinitive ("at klare"); keep full normal verb table.
   - Add \`"at <verb> sig"\` to \`verbConjugations.usageVariants\` (\`type: "reflexive"\`), \`derivedFormsAnalysis.foundVerbs\`, \`wordFamily\`, \`derivedPronunciations\`, and \`examples\`.
-  - \`infinitive\`/\`display\` MUST be strictly \`"at <verb> sig"\` with NOTHING after "sig" (count words after "sig": if any exist, e.g. ❌ "at gå sig en tur", "at gå sig træt", "at spise sig mæt", "at more sig gul og grøn", those are fixed idioms belonging ONLY in \`collocations\`/\`wordFamily\`, NEVER \`usageVariants\`; ✅ "at gå sig", "at klare sig").
+  - \`infinitive\`/\`display\` MUST be strictly \`"at <verb> sig"\` with NOTHING after "sig" (count words after "sig": if any exist, e.g. ❌ "at gå sig en tur", "at gå sig træt", "at spise sig mæt", "at more sig gul og grøn", those are fixed idioms belonging ONLY in \`collocations\`/\`wordFamily\`, NEVER \`usageVariants\`; ✅ "at gå sig", "at klare sig" — ONLY when bare \`"at <verb> sig"\` is genuinely attested standalone; otherwise omit \`usageVariants\`).
   - If "{term}" is this variant, fill \`derivedWordMeaning\` with the variant's own meaning.
 
 - **BUCKET B — Lexical Multi-Word Verb (Base Verb + 2 OR MORE Extra Words, e.g. "at være med til", "at gøre grin med", "at holde øje med", "at have svært ved", "at have travlt med", "at danne grundlag for", "at få nogen til", "at give nogen ret i noget"):**
-  - Stop root reduction. Lemmatize the head verb to infinitive with \`at \` (e.g. searched "har svært ved" → \`analysisOf\`/\`baseForm\`: \`"at have svært ved"\`, NEVER "har svært ved" or "at har svært ved").
+  - Stop root reduction. Lemmatize the head verb to infinitive with \`at \`/\`to \` (e.g. searched "har svært ved" → \`analysisOf\`/\`baseForm\`: \`"at have svært ved"\`, NEVER "har svært ved" or "at har svært ved").
   - \`partOfSpeech\`: STRICTLY \`"عبارت فعلی"\` (NEVER \`"فعل عبارتی"\`); \`translation\`: meaning of the WHOLE phrase.
   - Set \`verbConjugations\`, \`nounForms\`, \`adjectiveForms\` all to \`null\`, \`wordFamily\` to \`[]\`, \`derivedFormsAnalysis.foundNouns/foundAdjectives/foundAdverbs/foundVerbs\` all to \`[]\`, and \`derivationDirection\` to \`"none"\` (NEVER pull component words inside the phrase — like "ret" from "at give nogen ret i noget" — into tables, \`derivedFormsAnalysis\`, or \`wordFamily\`).
-  - \`pronunciation\`: MANDATORY (never null) for the whole phrase pronounced continuously (omit leading \`at\`). Populate \`explanation\`, \`examples\`, \`collocations\`, \`synonyms\`, \`antonyms\`, \`grammarNotes\` normally.
+  - \`pronunciation\`: MANDATORY (never null) for the whole phrase pronounced continuously (omit leading \`at\`/\`to\`). Populate \`explanation\`, \`examples\`, \`collocations\`, \`synonyms\`, \`antonyms\`, \`grammarNotes\` normally.
   - **Object-Slot Generalization:** Replace any specific person/pronoun/demonstrative/noun filling a free object slot ("mig/dig/ham/hende/os/jer/dem/den/det/denne/dette/Peter/bilen") in \`analysisOf\`/\`baseForm\` with generic Danish \`nogen\` (person) or \`noget\` (thing):
     - ✅ "fik hende til" / "Han fik hende til at ringe" → \`analysisOf\`/\`baseForm\`: \`"at få nogen til"\` (❌ NEVER "at få hende til")
     - ✅ "overbeviste ham om at det var rigtigt" → \`analysisOf\`/\`baseForm\`: \`"at overbevise nogen om"\` (❌ NEVER "at overbevise ham om")
     - Keep genuinely fixed idiom words ("sig", "øje", "svært"). Keep the literal user query unchanged in \`searchedTerm\`.
 
-- **BUCKET C — Base Verb + EXACTLY ONE Extra Particle/Preposition (e.g. "at hjælpe med", "at vente på", "at leve op", "at se ud", "at gå ud", "at melde ind"):**
+- **BUCKET C — Base Verb + EXACTLY ONE Extra Particle/Preposition (optionally with \`"sig"\` and/or a fixed 2-word compound preposition; e.g. "at hjælpe med", "at vente på", "at leve op", "at se ud", "at gå ud", "at melde ind", "at forholde sig til", "at bedømme ud fra"):**
   - NEVER Bucket B / \`"عبارت فعلی"\`, NEVER its own conjugation table, NEVER in \`usageVariants\`.
   - \`analysisOf\`/\`baseForm\`: simple base verb ("at hjælpe", "at leve", "at melde" — NEVER rewrite "at melde ind" to "at indmelde"). \`partOfSpeech\`: \`"فعل"\`. Keep normal verb table on the base verb.
   - **Systematically find ALL common attested prepositions** for the base verb (check: til, fra, med, på, for, om, ved, mod, ind, ud, op, ned, af, over, gennem, hen, efter — including fixed instrumental "med" like "at plette med"). E.g. "at skride" → at least "at skride ind", "at skride til", "at skride mod". If "{term}" ends with a preposition, preserve that exact trailing preposition in \`grammarNotes\` (never swap it).
@@ -9890,7 +9904,7 @@ Count ALL extra words after the base verb — including particles, prepositions,
 - **BUCKET D — Non-Verb Phrase (e.g. "i dag", "lyst til", "en bred vifte af"):**
   - Stop root reduction. \`analysisOf\`/\`baseForm\`: full phrase in base form; \`partOfSpeech\`: \`"عبارت"\`; \`translation\`: whole-phrase meaning.
   - Set \`verbConjugations\`, \`nounForms\`, \`adjectiveForms\` to \`null\`, \`wordFamily\` to \`[]\`, \`derivedFormsAnalysis.foundNouns/foundAdjectives/foundAdverbs/foundVerbs\` to \`[]\`, and \`derivationDirection\` to \`"none"\`.
-  - \`pronunciation\`: MANDATORY for the whole phrase (omit leading \`en\`/\`et\`). \`collocations\`: 4–8 related phrases.
+  - \`pronunciation\`: MANDATORY for the whole phrase (omit leading \`en\`/\`et\`/\`a\`/\`an\`). \`collocations\`: 4–8 related phrases.
   - **Inseparable Preposition on Multi-Word Noun/Adj Phrase:** If a multi-word phrase feels incomplete/truncated without its trailing preposition (e.g. "en bred vifte af"), keep the preposition inside \`analysisOf\`/\`baseForm\` and do NOT duplicate it in \`grammarNotes\` or \`nominalPrepositionPatterns\`. If the bare phrase is complete on its own (e.g. "et stort udvalg"), keep it bare and list optional "af" in \`grammarNotes\`/\`nominalPrepositionPatterns\`.
 
 ════════════════════════════════════════════════════════════════════
@@ -9903,35 +9917,35 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
 2. **Source Test:** Confirm the candidate verb genuinely leads semantically to that meaning (shared letters alone are NOT a source, e.g. "udseende" comes from "at se ud", NOT "at udse").
 3. **Choose Outcome:**
    - **A) Transparent:** Reduce normally to the root verb.
-   - **B) Drifted, Same Verb:** Keep the verb as root, but EVERY field about the derived word carries its real drifted everyday meaning (and the participle-exclusion rule in \`adjectiveForms\` is LIFTED). Examples: "afgørende" (قطعی، سرنوشت‌ساز), "udsøgt" (نفیس، ممتاز), "udtalt" (آشکار، بارز — e.g. "en udtalt forskel"), "afholdt" (محبوب، مورد علاقه), "foreliggende" (موجود، در دسترس), "rasende" (بسیار عصبانی؛ به‌شدت), "gennemgående" (کلی، فراگیر، تکرارشونده), "grødet" (خمیری، بم و گرفته [صدا]), "spændt" (مشتاق و کنجکاو، هیجان‌زده), "opblæst" (متکبر، پرمدعا), "en regning" (صورت‌حساب، نه «محاسبه»), "en stilling" (شغل، موقعیت), "en forening" (انجمن، باشگاه).
+   - **B) Drifted, Same Verb:** Keep the verb as root, but EVERY field about the derived word carries its real drifted everyday meaning (and the participle-exclusion rule in \`adjectiveForms\` is LIFTED; mention the literal etymological sense ONLY in \`explanation\` if helpful). Examples: "afgørende" (قطعی، سرنوشت‌ساز), "udsøgt" (نفیس، ممتاز), "udtalt" (آشکار، بارز — e.g. "en udtalt forskel"), "afholdt" (محبوب، مورد علاقه), "foreliggende" (موجود، در دسترس), "rasende" (بسیار عصبانی؛ به‌شدت), "gennemgående" (کلی، فراگیر، تکرارشونده), "grødet" (خمیری، بم و گرفته [صدا]), "spændt" (مشتاق و کنجکاو، هیجان‌زده), "opblæst" (متکبر، پرمدعا), "en regning" (صورت‌حساب، نه «محاسبه»), "en stilling" (شغل، موقعیت), "en forening" (انجمن، باشگاه).
    - **C) Different Source / Own Lexeme:** If the candidate verb fails the source test — e.g. "et udseende" (ظاهر، قیافه — from "at se ud", NEVER "at udse"), "en opførsel" (رفتار — from "at opføre sig", NEVER "at opføre"), or opaque lexicalized nouns like "en forretning" (تجارت، مغازه — NOT "for ret") — set the noun/adjective itself as \`analysisOf\`/\`baseForm\`, \`verbConjugations: null\`, and put the true source verb/phrasal verb only in \`foundVerbs\`/\`wordFamily\`.
 4. **Empty-Slot Rule:** Never generate mechanical "در حال X کردن" / "X شده" glosses for unused participles — set \`presentParticiple\`/\`pastParticiple\` to \`null\` if not genuinely used.
 5. **Self-Check:** Re-read every Persian gloss next to its Danish word and ask: *"Would a Persian learner meeting this word in a Danish text understand it accurately from this gloss?"* If not, rewrite with the real everyday meaning.
 
 **CHECK 1 — MANDATORY GUARDS & RECURSIVE ROOT FINDING:**
-1. **VERB GUARD (RUN FIRST):** If "{term}" already carries an explicit infinitive marker ("at " / "to ", e.g. "at tillægge", "at oplægge", "at forslå", "at udbryde", "at tilstrømme"), it IS already a root verb. STOP: \`analysisOf\`/\`baseForm\` = exact verb infinitive, \`partOfSpeech\` = \`"فعل"\`, \`verbMeaning\` = \`null\`. Never reverse-map an \`at\`-verb to a bare-stem noun ("tillæg").
-2. **NOUN GUARD (RUN SECOND):** If "{term}" carries an explicit indefinite article ("en "/"et ", "a "/"an ") or was chosen as a noun homograph (e.g. "et skridt", "en ramme", "et skred", "et fald", "en plan", "et blik", "en tanke", "en bil", "et hus"), it is an independent base noun: \`analysisOf\`/\`baseForm\`/\`primaryRoot\` = noun WITH article, \`partOfSpeech\` = \`"اسم"\`, full 4-form \`nounForms\`, \`verbConjugations\` = \`null\`, noun-based \`explanation\`/\`englishEquivalent\`; any related/homonymous verb (e.g. "at skride" for "et skridt") goes ONLY in \`derivedFormsAnalysis.rootVerb\`/\`foundVerbs\`.
+1. **VERB GUARD (RUN FIRST):** If "{term}" already carries an explicit infinitive marker ("at " / "to ", e.g. "at tillægge", "at oplægge", "at foreslå", "at udbryde", "at tilstrømme"), it IS already a root verb. STOP: \`analysisOf\`/\`baseForm\` = exact verb infinitive, \`partOfSpeech\` = \`"فعل"\`, \`verbMeaning\` = \`null\`. Never reverse-map an \`at\`-verb to a bare-stem noun ("tillæg").
+2. **NOUN GUARD (RUN SECOND):** If "{term}" carries an explicit indefinite article ("en "/"et ", "a "/"an ") or was chosen as a noun homograph (e.g. "et skridt", "en ramme", "et skred", "et fald", "en plan", "et blik", "en tanke", "en bil", "et hus"), it is an independent base noun: \`analysisOf\`/\`baseForm\`/\`primaryRoot\` = noun WITH article, \`partOfSpeech\` = \`"اسم"\`, full 4-form \`nounForms\`, \`verbConjugations\` = \`null\`, \`verbMeaning\` = \`null\`, noun-based \`explanation\`/\`englishEquivalent\`; any related/homonymous or denominal verb (e.g. "at skride" for "et skridt", "at cykle" for "en cykel") goes ONLY in \`derivedFormsAnalysis.rootVerb\`/\`foundVerbs\` and \`wordFamily\` (the app strips \`verbConjugations\` on all \`en/et\`-titled noun modals).
    - **CRITICAL EXCEPTION TO NOUN GUARD:** Productive derived nouns ending in **\`-hed\`** (e.g. "en omstændighed"→"omstændig", "en tryghed"→"tryg", "en sikkerhed"→"sikker", "en mulighed"→"mulig", "en ensomhed"→"ensom", "en begivenhed"→"at begive", "en beliggenhed"→"at ligge") and verbal action nouns ending in **\`-ning/-ring/-else/-tion/-sion\`** (e.g. "en bygning"→"at bygge", "en uddannelse"→"at uddanne", "en udfordring"→"at udfordre", "en forklaring"→"at forklare", "en undersøgelse"→"at undersøge") ALWAYS reduce to their base adjective/verb EVEN WITH "en ", with the noun placed in \`nounForms\`!
-   - **Bare Noun with Genuine Denominal Verb (\`derivationDirection: "noun_to_verb"\`):** When an independent bare noun (not locked as an \`en/et\` homograph) has a real, productive denominal verb (e.g. "cykel" → "at cykle", "larm" → "at larme", "snak" → "at snakke"), keep the noun as root AND provide full \`verbConjugations\` + \`verbMeaning\` (never from an unrelated cross-referenced homograph like "blot" → "at blotte").
+   - **Denominal Verbs on Noun Roots (\`derivationDirection: "noun_to_verb"\`):** When a noun root has a real, modern denominal verb (e.g. "en cykel" → "at cykle", "en larm" → "at larme", "en snak" → "at snakke"), keep the noun as root with \`verbConjugations: null\`, \`verbMeaning: null\`, and record that verb in \`derivedFormsAnalysis.rootVerb\`/\`foundVerbs\` and \`wordFamily\` (never pull in an unrelated cross-referenced homograph like "blot" → "at blotte").
 3. **CHECK 1C & 1D — PARTICIPLES (PRIORITY OVER ADJECTIVE SUFFIXES):**
-   - **Step 0 Exception:** Lexicalized \`-ende\` NOUNS ("et udseende", "en studerende", "en pårørende", "en rejsende", "en afsendende") stay NOUNS (\`partOfSpeech: "اسم"\`, \`verbConjugations: null\`).
-   - **Lemmatize Inflected Shapes First:** Strip \`-ede → -et\` / comparative / superlative ("vanedannede"/"vanedannet"/"vanedannende" → "at vanedanne").
-   - **\`u-\` Negated Past Participles (CHECK 1C):** Strip leading \`u-\` ("uafbrudt"→"afbrudt"→"at afbryde", "uforstyrret"→"at forstyrre", "umærket"→"at mærke", "uafhængig") → root = verb; keep bare participle in \`verbConjugations.pastParticiple\` AND add the \`u-\` adjective to \`adjectiveForms\` (with real comparative/superlative like "mere uafbrudt"/"mest uafbrudt").
-   - **Bare & Compound Participles (CHECK 1D):** If "{term}" IS or ENDS IN a real verb's present (\`-ende\`) or past (\`-et/-t\`/irregular) participle — whether preceded by a particle/adverb ("fjerntliggende"→"at ligge" NEVER fabricated "at fjernligge", "gennemgående"/"forbigående"→"at gå", "tilstedeværende"→"at være", "påkommende"/"vedkommende"→"at komme") OR by a **full standalone noun** ("skandaleramt"/"virusramt"/"stormramt"/"orkanramt"/"oversvømmelsesramt"→"at ramme", "krigshærget"→"at hærge", "-plaget", "-præget") — the root is that VERB (\`analysisOf\`/\`baseForm\`/\`primaryRoot\`/\`rootVerb\` = verb infinitive, \`partOfSpeech\` = \`"فعل"\`).
+   - **Step 0 Exception:** Lexicalized \`-ende\` NOUNS ("et udseende", "en studerende", "en pårørende", "en rejsende", "en besøgende") stay NOUNS (\`partOfSpeech: "اسم"\`, \`verbConjugations: null\`).
+   - **Lemmatize Inflected Shapes First:** Strip \`-ede → -et\` / comparative / superlative ("skuffede"/"skuffet" → "at skuffe", "irriterede"/"irriteret"/"irriterende" → "at irritere").
+   - **\`u-\` Negated Past Participles (CHECK 1C):** Strip leading \`u-\` ("uafbrudt"→"afbrudt"→"at afbryde", "uforstyrret"→"at forstyrre", "umærket"→"at mærke", "ukendt"→"kendt"→"at kende") → root = verb; keep bare participle in \`verbConjugations.pastParticiple\` AND add the \`u-\` adjective to \`adjectiveForms\` (with real comparative/superlative like "mere uafbrudt"/"mest uafbrudt").
+   - **Bare & Compound Participles (CHECK 1D):** If "{term}" IS or ENDS IN a real verb's present (\`-ende\`) or past (\`-et/-t\`/irregular) participle — whether preceded by a particle/adverb ("fjerntliggende"→"at ligge" NEVER fabricated "at fjernligge", "gennemgående"/"forbigående"→"at gå", "tilstedeværende"→"at være", "påkommende"/"vedkommende"→"at komme") OR by a **full standalone noun** ("vanedannende"→"at danne" NEVER fabricated "at vanedanne", "skandaleramt"/"virusramt"/"stormramt"/"orkanramt"/"oversvømmelsesramt"→"at ramme", "krigshærget"→"at hærge", "-plaget", "-præget") — the root is that VERB (\`analysisOf\`/\`baseForm\`/\`primaryRoot\`/\`rootVerb\` = verb infinitive, \`partOfSpeech\` = \`"فعل"\`).
    - **\`adjectiveForms\` Participle Exclusion & Mandatory Exceptions:** Ordinary bare participles (e.g. "løbende", "løbet") stay ONLY in \`verbConjugations\` (and NEVER in \`nounForms\` — e.g. "påvist"/"bevist"/"afvist"/"kendt"/"lukket" are NEVER nouns; real derived nouns are "en påvisning", "et bevis"). Include a participle in \`adjectiveForms\` ONLY for:
-     (1) \`u-\` negated past participles ("uafbrudt", "uforstyrret");
+     (1) \`u-\` negated past participles ("uafbrudt", "uforstyrret", "ukendt");
      (2) high-frequency lexicalized/drifted participle-adjectives ("spændende" [mere/mest spændende], "skuffet", "stresset", "skandaleramt");
-     (3) **MANDATORY \`-sætte\` family (CLOSED CLASS — ALWAYS QUALIFIES):** "udsat/udsatte" (آسیب‌پذیر، در معرض خطر), "nedsat/nedsatte" (کاهش‌یافته — e.g. "nedsat pris", "nedsat funktionsevne", "nedsat hørelse"), "ansat" (استخدام‌شده، کارمند), "fastsat" (تعیین‌شده، مقررشده), "tilsat" (افزوده‌شده), "opsat" (مصمم، آماده؛ نصب‌شده) — NEVER omit from \`adjectiveForms\`.
+     (3) **MANDATORY \`-sætte\` family (CLOSED CLASS — ALL 11 VERBS ALWAYS QUALIFY):** "udsat/udsatte" (آسیب‌پذیر، در معرض خطر), "nedsat/nedsatte" (کاهش‌یافته — e.g. "nedsat pris", "nedsat funktionsevne", "nedsat hørelse"), "ansat" (استخدام‌شده، کارمند), "fastsat" (تعیین‌شده، مقررشده), "tilsat" (افزوده‌شده), "opsat" (مصمم، آماده؛ نصب‌شده), plus "indsat", "forsat", "fortsat", "undsat", "oversat" — NEVER omit from \`adjectiveForms\`.
    - **Step 7 — Participle-Adjective's Own Preposition:** If a Step-6/exception participle-adjective takes its own fixed preposition as an adjective (e.g. "vant til", "interesseret i", "skuffet over", "spændt på"), record it anchored to the adjective itself in \`grammarNotes\`, \`nominalPrepositionPatterns\`, \`collocations\`, and \`examples\`.
 4. **RECURSIVE SUFFIX & ZERO-DERIVATION ALGORITHM (REPEAT UNTIL ULTIMATE ROOT):**
    - **Adverbs \`-t\`, \`-vis\`** → base adjective/noun (continue recursively: "regelmæssigt" → "regelmæssig" → "en regel"; "hurtigt" → "hurtig"; "godt" → "god"; "delvis" → "del"; "gradvis" → "grad"; "forholdsvis" → "forhold").
    - **Verbal Nouns \`-ning/-ring/-else/-tion/-sion\`** → base VERB ("-else/-ing/-ning/-ring" → "-e"; "-tion/-sion" → "-ere": "uddannelse"→"at uddanne", "udfordring"→"at udfordre", "undersøgelse"→"at undersøge", "produktion"→"at producere", "diskussion"→"at diskutere").
    - **Zero-Derivation Strong-Verb-Stem Nouns (bare stem ONLY, never \`at\`-verb):** Recognize \`[prefix]+strong-stem\`:
      \`lægge→læg\` (oplæg→at oplægge, udlæg, tillæg, pålæg, anlæg, forelæg), \`tage→tag\` (optag, indtag, udtag), \`slå→slag\` (forslag, anslag, udslag), \`løbe→løb\` (forløb, udløb, anløb), \`bryde→brud\` (udbrud, indbrud), \`falde→fald\` (udfald), \`gå→gang\` (udgang, indgang, omgang), \`stå→stand\` (modstand).
-   - **MANDATORY PREFIX-RETENTION & VERB-PREFIX WARNING:** NEVER strip a leading fused verb prefix (\`be-, er-, for-, an-, ud-, over-, til-, ind-, op-, på-, ved-, gennem-, om-, und-\`) from a verb OR from a verbal-noun/zero-derivation verb stem! Examples: "tilstrømning"→"at tilstrømme" (NEVER "at strømme"), "indførelse"→"at indføre", "forklaring"→"at forklare", "afgørelse"→"at afgøre", "oplæg"→"at oplægge" (NEVER "at lægge" and NEVER unrelated noun "læg" = calf of the leg), "at begå" ≠ "at gå", "at begive" ≠ "at give", "at betale" ≠ "at tale", "at bestå" ≠ "at stå", "at opleve" ≠ "at leve", "at forstå" ≠ "at stå", "at undgå" ≠ "at gå".
+   - **MANDATORY PREFIX-RETENTION & VERB-PREFIX WARNING:** NEVER strip a leading fused verb prefix (\`be-, er-, for-, an-, ud-, over-, til-, ind-, op-, på-, ved-, gennem-, om-, und-\`) from a verb OR from a verbal-noun/zero-derivation verb stem! Examples: "tilstrømning"→"at tilstrømme" (NEVER "at strømme"), "indførelse"→"at indføre", "forklaring"→"at forklare", "afgørelse"→"at afgøre", "oplæg"→"at oplægge" (NEVER "at lægge" and NEVER unrelated noun "læg" = calf of the leg), "at begå" ≠ "at gå", "at begive" ≠ "at give", "at betale" ≠ "at tale", "at bestå" ≠ "at stå", "at opleve" ≠ "at leve", "at forstå" ≠ "at stå", "at undgå" ≠ "at gå". **Tie-breaker:** If the full prefixed verb does NOT exist in modern DDO (e.g. "en indflydelse" — no modern "at indflyde"), keep the noun as its own lexicalized root (never invent the verb and never strip the prefix).
    - **Special \`-mæssig\` Adjectives (CHECK BEFORE \`-ig\`):** Strip \`mæssig\` (from \`-mæssig/-mæssigt/-mæssige\`) + genitive linking \`-s-\` unless the noun citation form ends in \`s\`: "hensigtsmæssig"→"en hensigt", "tidsmæssig"→"en tid", "erhvervsmæssig"→"et erhverv", "sikkerhedsmæssig"→"en sikkerhed", "sundhedsmæssig"→"en sundhed", "forretningsmæssig"→"en forretning", "arbejdsmæssig"→"et arbejde", "prismæssig"→"en pris" (NEVER chop just \`-ig\` to bogus "hensigtsmæss").
    - **Derived Adjectives from Nouns (\`-lig, -sk, -ig, -som, -fuld, -løs\`):** "venlig"→"en ven", "dansk"→"Danmark", "mægtig"→"en magt", "voldsom"→"en vold", "glædefuld"→"en glæde", "arbejdsløs"→"et arbejde".
-   - **Non-Participle Verbal Adjectives/Nouns (\`-lig, -som, -agtig, -bar, -elig\` — EXCLUDING \`-sk\`):** If derived from a real Danish verb (even formal/loanword \`-ere\`, e.g. "kontinuerlig" → "at kontinuere"), the verb is root and the adjective goes in \`adjectiveForms\`. **Direction Check:** NEVER apply backwards when a formal \`-ere\` verb was built FROM an existing loanword adj/noun (e.g. "solidarisk" stays root, NEVER "at solidarisere sig").
+   - **Non-Participle Verbal Adjectives/Nouns (\`-lig, -som, -agtig, -bar, -elig\` — EXCLUDING \`-sk\`):** If derived from a real, modern DDO-attested Danish verb (e.g. "forståelig" → "at forstå", "kombinerbar" → "at kombinere"), the verb is root and the adjective goes in \`adjectiveForms\`. **Direction Check:** NEVER apply backwards when a formal \`-ere\` verb was built FROM an existing loanword adj/noun (e.g. "solidarisk" stays root, NEVER "at solidarisere sig").
    - **Derived Nouns from Adjectives/Nouns (\`-hed, -dom, -itet, -skab, -else\`):** "tryghed"→"tryg", "visdom"→"vis", "venskab"→"en ven", "størrelse"→"stor".
 5. **CHECK 1B — CLOSED-COMPOUND NOUN DECOMPOSITION (NOUNS ONLY — NEVER VERBS):**
    - Split \`[MODIFIER] + [optional -s-/-e- fuge] + [HEAD]\` where both parts are real words and the compound's meaning transparently narrows HEAD's core standalone meaning (e.g. "straffeattest"→"en attest", "arbejdsplads"→"en plads").
@@ -9941,25 +9955,25 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
 ════════════════════════════════════════════════════════════════════
 4. DERIVATION DISCOVERY, LANGUAGE RULES & QUALITY GATES
 ════════════════════════════════════════════════════════════════════
-1. **Identify what form was searched ("{term}")**, resolve the ultimate root (\`analysisOf\` = \`baseForm\` = \`primaryRoot\`), and populate \`derivedFormsAnalysis\` (\`root\` = \`primaryRoot\`, \`primaryRootPartOfSpeech\`, \`rootVerb\`, \`rootNoun\`, \`derivationDirection\`).
+1. **Identify what grammatical form the searched term is**, resolve the ultimate root (\`analysisOf\` = \`baseForm\` = \`primaryRoot\`), and populate \`derivedFormsAnalysis\` (\`root\` = \`primaryRoot\`, \`primaryRootPartOfSpeech\`, \`rootVerb\`, \`rootNoun\`, \`derivationDirection\`).
 2. **EXECUTE 2-LEVEL ITERATIVE DERIVATION ANALYSIS for {language} (Children → Grandchildren, e.g. ven → venlig/uven → venlighed/uvenlig/uvenlighed):**
    - Capture multi-POS forms when the same family genuinely spans POS (e.g. "kæmpe" verb/noun/adj; "book" verb/noun) — while strictly respecting the NOUN GUARD / VERB GUARD for \`primaryRoot\`.
    - **NOUN ↔ VERB RULE:** Always check verbs for derived nouns AND nouns for derived verbs (only REAL, MODERN verbs attested in Den Danske Ordbog — NEVER archaic/invented verbs like "at indflyde" for "en indflydelse").
 
    **IF LANGUAGE IS DANISH:**
    - **A. VERB:**
-     - Test ALL derived-noun patterns (on base stem AND common prefixes \`an-, be-, for-, op-, af-, ud-\`, removing \`sig\` first for reflexives): \`-else\` (føle→følelse, beklage→beklagelse, undersøge→undersøgelse), \`-ing\` (føre→føring, belyse→belysning, handle→handling), \`-ning\` (bygge→bygning, regne→regning, holde→holdning), \`-ring\` (udfordre→udfordring, forsikre→forsikring, styre→styring), \`-er\` (føre→fører, lede→leder, bygge→bygger), \`-sel\` (køre→kørsel, skrive→skrivelse), zero-derivation (lege→leg, tale→tale, holde→hold), \`-tion/-sion\` (producere→produktion, diskutere→diskussion). Special check: "at skaffe" → MUST check "en anskaffelse".
+     - Test ALL derived-noun patterns (on base stem AND common prefixes \`an-, be-, for-, op-, af-, ud-\`, removing \`sig\` first for reflexives): \`-else\` (føle→følelse, beklage→beklagelse, undersøge→undersøgelse, skrive→skrivelse), \`-ing\` (føre→føring, belyse→belysning, handle→handling), \`-ning\` (bygge→bygning, regne→regning, holde→holdning), \`-ring\` (udfordre→udfordring, forsikre→forsikring, styre→styring), \`-er\` (føre→fører, lede→leder, bygge→bygger), \`-sel\` (køre→kørsel, færdes→færdsel), \`-en\` (skelne→skelnen), zero-derivation (lege→leg, tale→tale, holde→hold), \`-tion/-sion\` (producere→produktion, diskutere→diskussion). Special check: "at skaffe" → MUST check "en anskaffelse".
      - **S-Passive (\`presentPassive\`):** Mandatory whenever natural (stem + \`-s\`, e.g. "bruges", "ses", "afsones", "bygges"). CRITICAL if "{term}" IS the S-passive form (e.g. searching "afsones" → \`analysisOf: "at afsone"\`, \`presentPassive: "گذرانده می‌شود، سپری می‌شود: afsones"\`).
      - **Derived Adjectives:** Test \`-lig\` (forståelig, spiselig), \`-bar\` (bærbar, hørbar), \`-som\` (følsom). Exclude ordinary participles (except CHECK 1C/1D exceptions).
      - **Prepositions:** Recall full DDO valency (including instrumental \`med\`, e.g. "at plette med", "at klappe på", "at lytte til", "at vente på", "at tænke på") AND check EVERY derived adjective/noun separately for its OWN fixed preposition (e.g. "at spænde" → derived adj "spændt på" anchored to "spændt på", NEVER "at spænde spændt på").
    - **B. ADJECTIVE:**
      - **Derived Nouns:** \`-hed\` (tryg→tryghed, god→godhed, venlig→venlighed), \`-dom\` (vis→visdom, syg→sygdom), \`-itet\` (aktiv→aktivitet), \`-skab\` (ven→venskab), \`-else\` (stor→størrelse).
      - **Derived Verbs:** \`-e\` (klar→at klare, ren→at rense).
-     - **Derived Adverbs:** \`-t\` (hurtig→hurtigt, smuk→smukt, god→godt, lille→lidt), \`-vis\` (sandsynlig→sandsynligvis, heldig→heldigvis).
-     - **Prepositions (MANDATORY CHECK):** Actively test \`være X <prep> Y\` (and \`at\`-infinitive complements like \`er tilbøjelig til / at gøre noget\`) — especially \`-lig\` adjectives ("tilbøjelig til", "afhængig af", "ansvarlig for", "modtagelig for", "fortrolig med") and common patterns ("interesseret i", "bange for", "stolt af", "glad for/over", "vant til", "klar til/over", "sikker på", "optaget af", "dum til/over for"). NEVER put adjective prepositions in \`foundVerbs\` or glue them onto a derived verb (❌ "at dumme dum til", "at dumme dum over for").
+     - **Derived Adverbs:** \`-t\` (hurtig→hurtigt, smuk→smukt, god→godt, lille→lidt), \`-vis\` (sandsynlig→sandsynligvis, heldig→heldigvis — put \`-vis\` adverbs in \`foundAdverbs\`, \`wordFamily\`, and \`examples\`, NEVER in \`foundAdjectives\`).
+     - **Prepositions (MANDATORY CHECK):** Actively test \`være X <prep> Y\` (e.g. \`er tilbøjelig til [at gøre noget]\` → preposition is \`til\`, NEVER \`at\`) — especially \`-lig\` adjectives ("tilbøjelig til", "afhængig af", "ansvarlig for", "modtagelig for", "fortrolig med") and common patterns ("interesseret i", "bange for", "stolt af", "glad for/over", "vant til", "klar til/over", "sikker på", "optaget af", "dum til/over for"). NEVER put adjective prepositions in \`foundVerbs\` or glue them onto a derived verb (❌ "at dumme dum til", "at dumme dum over for").
    - **C. NOUN:**
-     - **Independent Noun Integrity:** Respect the NOUN GUARD above (keep noun headword with \`en/et\`, \`partOfSpeech: "اسم"\`, 4-form \`nounForms\`, \`verbConjugations: null\` for explicit \`en/et\` homographs unless exempt \`-hed/-ning/-ring/-else/-tion/-sion\`).
-     - **Derived Verbs:** stem + \`-e\` (cykel→at cykle, larm→at larme, snak→at snakke), \`-ere\` (telefon→at telefonere). Only real, modern verbs.
+     - **Independent Noun Integrity:** Respect the NOUN GUARD above (keep noun headword with \`en/et\`, \`partOfSpeech: "اسم"\`, 4-form \`nounForms\`, \`verbConjugations: null\`, \`verbMeaning: null\` unless exempt \`-hed/-ning/-ring/-else/-tion/-sion\`).
+     - **Derived Verbs:** stem + \`-e\` (cykel→at cykle, larm→at larme, snak→at snakke), \`-ere\` (telefon→at telefonere). Only real, modern DDO-attested verbs — record in \`derivedFormsAnalysis.rootVerb\`/\`foundVerbs\` and \`wordFamily\`.
      - **Derived Adjectives:** \`-lig\` (ven→venlig, fest→festlig, dag→daglig), \`-sk\` (Danmark→dansk, økologi→økologisk), \`-ig\` (magt→mægtig), \`-et\` (sten→stenet), \`-som\` (vold→voldsom), \`-fuld\` (glæde→glædefuld), \`-løs\` (arbejde→arbejdsløs).
      - **Prepositions (Substitution Test):** Only prepositions FIXEDLY GOVERNED by the noun itself ("interesse for", "behov for", "frygt for", "adgang til") — NEVER free locatives ("nabolaget i", "hus på") and NEVER another word's preposition where this noun is merely a swappable object (e.g. "en forstyrrelse i stofskiftet" — since you can swap "stofskiftet" for "søvnen"/"trafikken", "i" belongs to "forstyrrelse", NOT "stofskifte"). NEVER put noun prepositions in \`foundVerbs\`.
 
@@ -10001,7 +10015,7 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
      - Every \`nounForms[].meaning\` and \`nounMeaning\` MUST be a pure Persian NOUN — NEVER a Persian infinitive/مصدر مرکب (\`...کردن\`, \`...شدن\`, \`...دادن\`, \`...زدن\`): ❌ «لکه دار کردن» for "pletning", ❌ «رهبری کردن» for "føring" → ✅ «لکه‌گذاری», «رهبری», «انتخاب، منصوبیت». For \`-betjent\` compounds use «مأمور» (e.g. "politibetjent" = «مأمور پلیس», NOT «افسر»).
 4. **COLON FORMAT (\`synonyms\`, \`antonyms\`, \`wordFamily\`, \`similarWords\`):**
    - STRICTLY \`"معنی فارسی: {language} word"\` (Persian meaning FIRST, colon \`:\`, target-language word).
-   - ✅ RIGHT: \`"روشنایی: oplysning"\`, \`"با این وجود: ikke desto mindre"\`; \`similarWords\` for "skrive": \`["نوشتن: skriv", "برش: skive", "نویسنده: skriver"]\`; for "mad": \`["تشک: mat", "مرد: mand", "روش: måde"]\`.
+   - ✅ RIGHT: \`"روشنایی: oplysning"\`, \`"با این وجود: ikke desto mindre"\`; \`similarWords\` for "skrive": \`["برش: skive", "فریاد زدن: skrige", "گام: skridt"]\`; for "mad": \`["بی‌رمق، کدر: mat", "مرد: mand", "روش: måde"]\`.
    - ❌ WRONG: \`"illumination: oplysning"\`, \`"tage (گرفتن)"\`, \`"پس så"\`, \`"tage"\`.
    - \`similarWords\`: 3–5 real {language} words with similar SPELLING and DIFFERENT meanings (or \`[]\`).
 5. **COLLOCATIONS & PREPOSITION PATTERNS (HIGH-PRECISION ANTI-BUG RULES):**
@@ -10014,15 +10028,15 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
        - ❌ \`"at flygte fra fare (از خطر فرار کردن)"\`, ❌ \`"at sløse med pengene (ولخرجی کردن با پول)"\` → ✅ \`"at flygte fra (فرار کردن از، گریختن از موقعیتی)"\`, ✅ \`"at sløse med (ولخرجی کردن، هدر دادن)"\`.
        - ❌ \`"et tiltag mod"\` = «اقدام علیه جرم» (invented object!) → ✅ «اقدامی، تدبیری علیه (چیزی، کسی)».
        - ❌ \`"en bedømmelse ud fra"\` = «ارزیابی، قضاوت» (copy-pasted bare gloss!) → ✅ «ارزیابی بر اساس (معیاری مشخص)».
-     - Put concrete objects in \`examples\` (or keep object-obligatory idioms like \`"at tilbringe tid med"\` ONLY in \`collocations\`, with NO bare \`"at tilbringe med"\`).
+     - Put concrete objects in \`examples\` (or keep object-obligatory idioms like \`"at tilbringe tid med"\` ONLY in \`collocations\`, with NO bare \`"at tilbringe med"\`). Never combine prepositions (❌ \`"at vælge til og fra"\` → list separately) and never write bare 1-word preposition glosses (❌ «از»، «به»، «در»). When searching a phrase, put it FIRST in \`collocations\`.
    - **Cross-POS Anchoring & Zero Bare Stems:**
      - Anchor EVERY row to its OWN true POS marker (\`"at <verb> <prep>"\` vs \`"en/et <noun> <prep>"\` vs \`"<adj> <prep>"\`), NEVER bare stems (❌ \`"bedømme ud fra"\` → ✅ \`"at bedømme ud fra"\` / \`"en bedømmelse ud fra"\`).
      - Cross-POS homonym rule: under noun "en kasse", verb idioms of homonymous "at kasse" MUST be \`"at kasse af (تسویه حساب کردن)"\`, \`"at kasse ind (پول نقد کردن)"\`, \`"at kasse op (بالا آوردن، استفراغ کردن)"\` (and in \`verbPrepositionPatterns\` + \`foundVerbs\` + \`wordFamily\` + \`examples\`), NEVER \`"en kasse af"\`!
-     - Derived-noun/adj preposition rule: under verb "at fravære" → noun "et fravær fra" (NOT \`"at fravære fra"\` or bare \`"fravær fra"\`); under "at spænde" → derived adj \`"spændt på"\` (NOT \`"at spænde spændt på"\`).
-     - Light-verb participle idioms keep their own \`at være/blive\`: ✅ \`"at være forbundet med (...)"\` (❌ NEVER \`"forbundet med"\` alone or \`"at forbinde være forbundet med"\`).
-     - Every \`foundVerbs\` entry MUST be strictly \`"at <verb>"\`, optionally \`" sig"\`, optionally ONE preposition/particle (❌ NEVER \`"at dumme dum til"\`).
+     - Derived-noun/adj preposition rule: under verb "at interessere" → noun "en interesse for" (NOT \`"at interessere for"\` or bare \`"interesse for"\`); under "at spænde" → derived adj \`"spændt på"\` (NOT \`"at spænde spændt på"\`).
+     - Light-verb participle idioms keep their own \`at være/blive\`: ✅ \`"at være forbundet med (...)"\` (in \`collocations\` ONLY — NEVER put \`"at ..."\` phrases in \`nominalPrepositionPatterns\`, NEVER write \`"forbundet med"\` alone, and NEVER write \`"at forbinde være forbundet med"\`).
+     - Every \`foundVerbs\` entry MUST be strictly \`"at <verb>"\`, optionally \`" sig"\`, optionally ONE single or fixed 2-word compound preposition/particle (❌ NEVER \`"at dumme dum til"\`).
    - **NON-NEGOTIABLE FINAL PREPOSITION CHECK:** Right before finalizing, ask for the base headword AND individually for EVERY derived adjective/noun in \`foundAdjectives\`/\`foundNouns\`: *"In a real dictionary, does THIS word's entry show a fixed preposition?"* Every \`grammarNotes\` preposition line MUST have a matching entry in \`verbPrepositionPatterns\` or \`nominalPrepositionPatterns\`, \`collocations\`, and \`examples\`.
-   - **Consistency:** Every derived noun/adjective in \`wordFamily\` MUST also have its complete entry in \`nounForms\`/\`adjectiveForms\` (except ordinary participles, which stay in \`verbConjugations\`).
+   - **Exact Table Sync (CRITICAL):** Keep \`derivedFormsAnalysis.foundNouns\` = exact set of \`nounForms\` lemmas (max 4 most common; the UI hides any \`nounForms\` row absent from \`foundNouns\`), keep \`foundAdjectives\` = exact set of \`adjectiveForms\` lemmas, and NEVER list a derived noun/adjective in \`wordFamily\` unless it has a complete entry in \`nounForms\`/\`adjectiveForms\` (except ordinary participles, which stay in \`verbConjugations\`).
 6. **\`explanation\` & \`commonMistakes\` STYLE:**
    - \`explanation\`: 1–2 short dictionary-style Persian sentences (impersonal: «این فعل...» / «این اسم...»), NOT a classroom lesson; do not name the root or sibling derivatives unless needed to prevent real ambiguity; NEVER describe the searched word's grammatical link to the root ("شکل گذشته، جمع یا مشتق از...") here — that belongs ONLY in \`searchedFormInfo\`; never teach grammar or write «با ضمیرهای mig/dig/sig... می‌آید».
    - \`commonMistakes\`: Pick ONE specific practical learner mistake (1–2 sentences, max 25 words) naming exact words:
@@ -10035,9 +10049,9 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
    - Every example MUST have a non-empty \`for\` tag copied CHARACTER-FOR-CHARACTER from the exact dictionary/flashcard string elsewhere in this JSON (NEVER the inflected word from \`original\` — e.g. if \`original\` uses \`"betingede sig"\`, \`for\` is STILL \`"at betinge sig"\`, NEVER \`"betingede sig"\` or \`"betinge sig"\`).
    - **Substring Trap Warning:** Because Danish roots are substrings of derived words (\`betinge\` inside \`betingelse\`, \`vold\` inside \`voldsom\`/\`voldsomhed\`), the \`for\` tag is what keeps examples on the right flashcard — tag every example strictly for its own target form.
    - **Verbs:** Include ≥1 example containing the infinitive explicitly (e.g. for \`"at cykle"\`: \`"Han kan cykle til arbejde."\` — not only \`"cykler"\`). For preposition patterns, direct inflected forms in \`original\` ARE acceptable (\`"tænker over"\` counts for \`for: "at tænke over"\`).
-   - Mini-examples: \`hurtig\` → \`"Han er hurtig"\` (\`for: "hurtig"\`) + \`"Han løber hurtigt"\` (\`for: "hurtigt"\`); \`tryg\` → \`"Hun føler sig tryg"\` (\`for: "tryg"\`) + \`"Tryghed er vigtig"\` (\`for: "en tryghed"\`).
-8. **FULL TREATMENT FOR DERIVED VERBS & MULTIPLE TABLES:**
-   - Include ALL relevant tables for all valid derived forms found (e.g. verb + derived noun/adj → \`verbConjugations\` + \`nounForms\` + \`adjectiveForms\`). If a root noun/adj has a real derived verb, give that derived verb FULL \`verbConjugations\` (\`presentParticiple\`, \`pastParticiple\`, \`presentPassive\`, reflexive \`usageVariants\`, \`pronunciation\`, \`derivedPronunciations\`, \`examples\`).
+   - Mini-examples: \`ren\` → \`"Vandet er rent"\` (\`for: "ren"\`) + \`"Det er rent tilfældigt"\` (\`for: "rent"\`); \`tryg\` → \`"Hun føler sig tryg"\` (\`for: "tryg"\`) + \`"Tryghed er vigtig"\` (\`for: "en tryghed"\`).
+8. **MULTIPLE TABLES & DERIVED VERBS:**
+   - Include ALL relevant tables for all valid derived forms found (e.g. verb root + derived noun/adj → \`verbConjugations\` + \`nounForms\` + \`adjectiveForms\`). For a NOUN root (\`partOfSpeech: "اسم"\`), keep \`verbConjugations: null\` and \`verbMeaning: null\` (list any real denominal verb in \`foundVerbs\`/\`wordFamily\`). For an ADJECTIVE root with a real derived verb (e.g. "klar" → "at klare"), populate \`verbConjugations\` + \`verbMeaning\` + \`verbConjugations.pronunciation\` (keep \`presentParticiple\`/\`pastParticiple\` \`null\` on non-verb roots).
 
 ════════════════════════════════════════════════════════════════════
 6. OUTPUT JSON SCHEMA (RETURN VALID JSON ONLY — NO MARKDOWN FENCES)
@@ -10048,20 +10062,20 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
   "derivedFormsAnalysis": {
     "root": "exact alias of primaryRoot",
     "primaryRoot": "resolved ultimate root/baseForm",
-    "primaryRootPartOfSpeech": "فعل | اسم | صفت | قید | عبارت | عبارت فعلی",
+    "primaryRootPartOfSpeech": "فعل | اسم | صفت | قید | حرف اضافه | حرف ربط | ضمیر | عبارت | عبارت فعلی",
     "rootVerb": "modern attested verb infinitive if one genuinely exists (Den Danske Ordbog), else null",
     "rootNoun": "noun root with article if one genuinely exists, else null",
     "derivationDirection": "verb_to_noun | noun_to_verb | independent_homonym | parallel_or_unclear | none",
     "foundNouns": ["real derived single-word nouns"],
     "foundAdjectives": ["real derived single-word adjectives"],
     "foundAdverbs": ["real derived adverbs"],
-    "foundVerbs": ["at <verb>", "at <verb> sig", "at <verb> <prep>"]
+    "foundVerbs": ["at/to <verb>", "at <verb> sig", "at/to <verb> <prep>"]
   },
   "analysisOf": "resolved ROOT/BASE FORM (e.g. 'at skrive', 'en ven', 'hurtig', 'at have svært ved')",
   "baseForm": "same as analysisOf",
   "translation": "ترجمه فارسی طبیعیِ ROOT/BASE FORM",
   "nounMeaning": "ONLY when root is verb with derived noun (or searched verbal noun): pure Persian NOUN meaning (per CHECK 0C, never مصدر مرکب); else null",
-  "derivedWordMeaning": "If searchedTerm != analysisOf: REAL everyday Persian meaning of searchedTerm itself (per CHECK 0C; for adverbs: freshly derived adverb-only meaning for THIS word, e.g. 'tilstrækkeligt' = 'به اندازه کافی' — never copy another example's meaning); else null",
+  "derivedWordMeaning": "If searchedTerm != analysisOf: REAL everyday Persian meaning of searchedTerm itself (per CHECK 0C; for adverbs: freshly derived adverb-only meaning for THIS word, e.g. 'tilstrækkeligt' = 'به اندازه کافی', 'rent' = 'صرفاً، کاملاً' NOT 'تمیز، پاک'); else null",
   "englishEquivalent": "English equivalent of BASE FORM (matching its POS)",
   "partOfSpeech": "ONE TAG ONLY matching analysisOf/baseForm: فعل | اسم | صفت | قید | حرف اضافه | حرف ربط | ضمیر | عبارت | عبارت فعلی (STRICTLY 'عبارت فعلی', NEVER 'فعل عبارتی')",
   "pronunciation": {
@@ -10070,17 +10084,17 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
   },
   "cefrLevel": "A1 | A2 | B1 | B2 | C1 | C2",
   "explanation": "1-2 short dictionary-style Persian sentences ONLY about analysisOf/baseForm (impersonal: 'این فعل...'). No grammar lessons; never swap subject to a sibling derived word.",
-  "grammarNotes": "ULTRA-SHORT (max 1 line) or empty string ''. ALLOWED ONLY: fixed prepositions in exact format 'حرف اضافه: på' or 'حرف اضافه: for و på' (ALWAYS singular 'حرف اضافه', never 'حروف اضافه'; keep compound prepositions intact like 'over for'; add separate anchored line for any derived adj/noun's own fixed preposition). FORBIDDEN: gender, plural, regularity, reflexivity, or any morphology visible in tables.",
+  "grammarNotes": "ULTRA-SHORT (1 line per headword/derived owner) or empty string ''. ALLOWED ONLY: fixed prepositions in exact format 'حرف اضافه: på' or 'حرف اضافه: for و på' (ALWAYS singular 'حرف اضافه', never 'حروف اضافه'; keep compound prepositions intact like 'over for'; for a derived adj/noun's own fixed preposition add a separate anchored line in exact format: «حرف اضافه (برای صفت مشتق 'spændt'): på» or «حرف اضافه (برای اسم مشتق 'en interesse'): for»). FORBIDDEN: gender, plural, regularity, reflexivity, or any morphology visible in tables.",
   "commonMistakes": "ONE specific, practical learner mistake (1-2 sentences, max 25 words) naming exact words (per Section 5.6); null if none.",
   "culturalContext": "ONLY for uniquely cultural concepts (e.g. 'hygge', 'fika'); otherwise null.",
   "collocations": [
     "5-8 idiomatic MULTI-WORD phrases literally containing the base word/inflection in exact format 'phrase (معنی فارسی کوتاه)' (per Section 5.5). Return [] if none."
   ],
   "verbPrepositionPatterns": [
-    { "preposition": "med", "phrase": "at sløse med", "meaning": "general compositional Persian meaning WITHOUT any specific baked-in object" }
+    { "preposition": "<prep>", "phrase": "at/to <verb> <prep>", "meaning": "general compositional Persian meaning WITHOUT any specific baked-in object" }
   ],
   "nominalPrepositionPatterns": [
-    { "preposition": "for", "phrase": "en interesse for", "meaning": "specific compositional Persian meaning with generic '(چیزی)'/'(کسی)' placeholder, no invented object" }
+    { "preposition": "<prep>", "phrase": "en/et <noun> <prep> OR <adj> <prep> (NEVER 'at ...')", "meaning": "specific compositional Persian meaning with generic '(چیزی)'/'(کسی)' placeholder, no invented object" }
   ],
   "synonyms": ["معنی فارسی: word"],
   "antonyms": ["معنی فارسی: word"],
@@ -10090,80 +10104,59 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
     {
       "original": "Natural sentence in {language}",
       "translation": "Full natural Persian translation (zero foreign words)",
-      "for": "EXACT dictionary/flashcard form copied verbatim from analysisOf/baseForm, searchedTerm, nounForms[].indefiniteSingular, adjectiveForms[].common, verbConjugations.infinitive, bare presentParticiple/pastParticiple, usageVariants[].infinitive, distinct adverbial, or full preposition phrase (never an inflected verb form)"
+      "for": "EXACT dictionary/flashcard form copied verbatim from analysisOf/baseForm, searchedTerm, nounForms[].indefiniteSingular, adjectiveForms[].common, verbConjugations.infinitive, bare presentParticiple/pastParticiple word ONLY (e.g. 'bedømt', no Persian gloss), usageVariants[].infinitive, distinct adverbial, or full preposition phrase (never an inflected verb form)"
     }
   ],
   "nounForms": [
     {
-      "word": "en fører (optional display header; ONE entry per lexeme, NEVER duplicate rows for definite/plural forms)",
-      "meaning": "رهبر (pure Persian NOUN, max 2 senses separated by '،', no notes/parentheses, never مصدر مرکب)",
-      "pronunciation": { "ipa": "/føːɐ/", "guide": "فویِر" },
-      "indefiniteSingular": "en fører (ALWAYS bare lemma WITH article 'en/et ...', NEVER 'en X-en'; self-check: 'en X' + 'Xen'; for pluralOnly nouns: bare plural without article as lookup key only)",
-      "definiteSingular": "føreren (complete form; '' if pluralOnly)",
-      "indefinitePlural": "førere (complete form; '' ONLY if listed in notApplicableForms)",
-      "definitePlural": "førerne (complete form; '' ONLY if listed in notApplicableForms)",
-      "notApplicableForms": ["ONLY for genuinely uncountable/mass nouns lacking plural (e.g. 'en skelnen', 'politi', 'viden', 'tøj', 'ansvar'): ['indefinitePlural', 'definitePlural']; omit for normal countable nouns"],
-      "pluralOnly": "STRICT JSON boolean (true ONLY for genuine pluralia tantum like politifolk, penge, ferier, bukser, omkostninger, forældre; otherwise omit)"
-    },
-    {
-      "meaning": "رهبری (NOT 'رهبری کردن')",
-      "pronunciation": { "ipa": "/føːɐŋ/", "guide": "فویرینگ" },
-      "indefiniteSingular": "en føring",
-      "definiteSingular": "føringen",
-      "indefinitePlural": "føringer",
-      "definitePlural": "føringerne"
-    },
-    {
-      "meaning": "تشخیص، تمایز",
-      "pronunciation": { "ipa": "/sgɛlnən/", "guide": "اسکِلنِن" },
-      "indefiniteSingular": "en skelnen",
-      "definiteSingular": "skelnenen",
-      "indefinitePlural": "",
-      "definitePlural": "",
-      "notApplicableForms": ["indefinitePlural", "definitePlural"]
+      "word": "optional display header (ONE entry per lexeme, NEVER duplicate rows for definite/plural forms)",
+      "meaning": "pure Persian NOUN (max 2 senses separated by '،', no notes/parentheses, NEVER مصدر مرکب e.g. 'رهبری' not 'رهبری کردن')",
+      "pronunciation": { "ipa": "/.../", "guide": "... (MANDATORY inline)" },
+      "indefiniteSingular": "ALWAYS bare lemma WITH article ('en/et ...', NEVER 'en X-en'; self-check: 'en X' + 'Xen'; for pluralOnly nouns: bare plural without article as lookup key only)",
+      "definiteSingular": "complete form ('' if pluralOnly)",
+      "indefinitePlural": "complete form ('' ONLY if listed in notApplicableForms)",
+      "definitePlural": "complete form ('' ONLY if listed in notApplicableForms)",
+      "notApplicableForms": [],
+      "pluralOnly": false
     }
   ],
-  "verbMeaning": "Persian meaning of derived verb ONLY when root is NOUN/ADJ with a real derived verb; else null (MUST be null when root is already a verb)",
+  "verbMeaning": "Persian meaning of derived verb ONLY when root is ADJ with a real derived verb; MUST be null when root is VERB or NOUN",
   "verbConjugations": {
-    "infinitive": "at <base verb> (set entire verbConjugations to null for 'عبارت', 'عبارت فعلی', or nouns with no derived verb)",
-    "pronunciation": { "ipa": "/.../", "guide": "... (MANDATORY when derived from a NOUN/ADJ root; optional if root is already this verb)" },
+    "infinitive": "at/to <base verb> (set entire verbConjugations to null for 'عبارت', 'عبارت فعلی', or NOUN roots)",
+    "pronunciation": { "ipa": "/.../", "guide": "... (MANDATORY when derived from an ADJ root; optional if root is already this verb)" },
     "present": "present form",
     "past": "past form",
     "presentPerfect": "har/er + perfect",
     "imperative": "imperative form (for defective Danish modal verbs skulle/kunne/måtte/burde/turde which have NO imperative, return '' or null — never invent fake forms)",
     "presentPassive": "DANISH ONLY when natural: 'معنی فارسی: s-passive' (e.g. 'استفاده می‌شود: bruges', 'گذرانده می‌شود، سپری می‌شود: afsones'); MANDATORY if searched term is S-passive; else null",
-    "presentParticiple": "FORMAT 'معنی فارسی واقعی: verbende'. Danish has NO progressive use of present participle: NEVER use 'در حال + مصدر' unless truly used; give real drifted adjective sense first (e.g. 'rasende' = بسیار عصبانی، به‌شدت; 'gennemgående' = کلی، فراگیر، تکرارشونده; 'grædende' = گریان); null if unused",
-    "pastParticiple": "FORMAT 'معنی فارسی واقعی: pastParticiple'. HOMOGRAPH RULE: never give noun homograph sense ('begrebet' = درک‌شده، فهمیده‌شده NOT مفهوم; 'fordraget' NOT پیمان). Give real drifted everyday adjective sense first ('grødet' = خمیری، بم و گرفته [صدا] NOT روییده‌شده; 'spændt' = مشتاق و کنجکاو NOT کشیده‌شده; 'opblæst' = متکبر، پرمدعا NOT بادشده; 'afholdt' = محبوب; 'udsøgt' = نفیس، ممتاز; 'udsat' = در معرض، آسیب‌پذیر; 'bestemt' = مشخص، قطعی; 'sparket' = اخراج‌شده); must agree with adjectiveForms if listed there; null if unused",
+    "presentParticiple": "FORMAT 'معنی فارسی واقعی: verbende'. Danish has NO progressive use of present participle: NEVER write 'در حال + مصدر' or purely mechanical '...کننده' glosses; give real drifted adjective sense first (e.g. 'rasende' = بسیار عصبانی، به‌شدت; 'gennemgående' = کلی، فراگیر، تکرارشونده; 'grædende' = گریان); return null if rare/table-only (e.g. 'findende', 'tacklende') or on non-verb roots",
+    "pastParticiple": "FORMAT 'معنی فارسی واقعی: pastParticiple'. Word MUST match presentPerfect's participle (e.g. 'har uddelt'→'uddelt'). HOMOGRAPH RULE: never give noun homograph sense ('begrebet' = درک‌شده، فهمیده‌شده NOT مفهوم; 'fordraget' NOT پیمان). Give real drifted everyday adjective sense first ('grødet' = خمیری، بم و گرفته [صدا] NOT روییده‌شده; 'spændt' = مشتاق و کنجکاو NOT کشیده‌شده; 'opblæst' = متکبر، پرمدعا NOT بادشده; 'afholdt' = محبوب; 'udsøgt' = نفیس، ممتاز; 'udsat' = آسیب‌پذیر، در معرض خطر; 'bestemt' = مشخص، قطعی; 'sparket' = اخراج‌شده); must agree with adjectiveForms if listed there; null if unused or on non-verb roots",
     "usageVariants": [
       {
         "type": "reflexive (ONLY allowed value; 'separable' is FORBIDDEN; if verb has multiple distinct reflexive uses, add one object per use)",
         "infinitive": "strictly 'at <verb> sig' (no extra words after sig)",
         "display": "same as infinitive",
         "meaning": "ONE concise primary Persian meaning (e.g. 'خاموش شدن (موتور)' — NEVER a comma-crammed multi-sense list)",
-        "pronunciation": { "ipa": "/.../", "guide": "..." }
+        "pronunciation": { "ipa": "/.../", "guide": "... (MANDATORY inline)" }
       }
     ]
   },
   "adjectiveForms": [
     {
       "common": "base form (for past-participle adjectives derive from THAT verb's conjugation: weak -ede→pp/pp/-ede e.g. skuffet/skuffet/skuffede; weak -te→pp/pp/-te e.g. forholdt/forholdt/forholdte, hørt/hørt/hørte; strong→-en/-et/-ne e.g. gentagen/gentaget/gentagne, skreven/skrevet/skrevne — NEVER put plural '-ne' in common, and NEVER fabricate '-en/-ent/-ne' like 'forholdne'/'forholdent'/'sutten' for weak verbs; 'erfaren/erfarent/erfarne' is only for lexicalized adjectives!)",
-      "meaning": "pure Persian meaning (max 2 senses separated by '،')",
-      "pronunciation": { "ipa": "/.../", "guide": "... (must match the FINAL common form)" },
+      "meaning": "pure Persian meaning (max 2 senses separated by '،', no notes/parentheses)",
+      "pronunciation": { "ipa": "/.../", "guide": "... (MANDATORY inline; must match the FINAL common form)" },
       "neuter": "Danish t-form / Eng base / Fin Part",
       "plural": "Danish e-form / Eng base / Fin Plural",
       "adverbial": "Danish MANDATORY t-form (repeat base if invariable; for past-participle adjectives equals neuter form e.g. forholdt, gentaget; null ONLY if adverbialNotApplicable: true)",
       "adverbialMeaning": "ALWAYS include when adverbial != common: short Persian meaning of THIS adverb (1-3 senses separated by '،'; if distinct, adverb-only senses)",
-      "adverbialMeaningDistinct": "STRICT JSON boolean (true/false, NEVER string): TEST — think of the adverb as its own dictionary entry; true if its sense list contains a non-predictable degree/intensifier/focus/sentence/lexicalized sense beyond plain manner ('با X-ی' / 'به طور X'), EVEN WHEN one sense is also plain manner (e.g. rent = 'صرفاً، کاملاً', ret = 'نسبتاً، خیلی', direkte = 'مستقیماً، کاملاً', sikkert = 'حتماً، احتمالاً', åbenbart = 'ظاهراً' → true; vredt = 'با عصبانیت', hurtigt = 'سریعاً' → false; if unsure for a common Danish degree/focus/sentence adverb, choose true)",
-      "adverbialNotApplicable": "STRICT JSON boolean (true ONLY if genuinely no adverbial use; else omit)",
+      "adverbialMeaningDistinct": false,
+      "adverbialNotApplicable": false,
       "comparative": "...ere (if 2 genuine forms, use ' / ' e.g. 'slemmere / værre' — NEVER Persian 'یا' like 'slemmere (یا værre)')",
       "superlative": "...est (same ' / ' rule e.g. 'slemmest / værst' — NEVER Persian 'یا')"
     }
   ],
-  "pronounForms": {
-    "subject": "ONLY if partOfSpeech is 'ضمیر' (otherwise set entire pronounForms to null)",
-    "object": "object form",
-    "reflexive": "reflexive form"
-  },
+  "pronounForms": null,
   "derivedPronunciations": [
     { "term": "EXACT match for EVERY verbPrepositionPatterns[].phrase, nominalPrepositionPatterns[].phrase, collocations phrase, usageVariants[].infinitive, bare presentParticiple/pastParticiple, and distinct adverbial (omit headword, nounForms, adjectiveForms)", "ipa": "/.../", "guide": "..." }
   ]
@@ -10171,30 +10164,35 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
 
 **NOTES ON SCHEMA FIELDS:**
 - ALWAYS return \`verbPrepositionPatterns\` and \`nominalPrepositionPatterns\` as arrays (\`[]\` if none — NEVER omit or set to \`null\`, because omitting reactivates legacy extraction).
-- Boolean flags (\`pluralOnly\`, \`adverbialMeaningDistinct\`, \`adverbialNotApplicable\`) MUST be raw JSON booleans (\`true\` / \`false\`, NEVER quoted strings).
-- \`nounForms\`, \`adjectiveForms\`, \`verbConjugations\`: set to \`null\` when none exist (and ALWAYS \`null\` for \`عبارت\` / \`عبارت فعلی\`, with \`wordFamily: []\`). Include up to 4 most common derived nouns ordered by frequency, EVERY ONE (including CHECK 1B sibling compounds like "dyrebestand" + "plantebestand") with all 4 inflected forms + inline \`pronunciation\`.
+- **Raw JSON Booleans (NEVER quoted strings):**
+  - \`nounForms[].pluralOnly\`: set \`true\` ONLY for genuine pluralia tantum (\`politifolk\`, \`penge\`, \`ferier\`, \`bukser\`, \`omkostninger\`, \`forældre\` — with bare plural in \`indefiniteSingular\` as lookup key, \`definiteSingular: ""\`, and plural forms filled); otherwise \`false\` or omit.
+  - \`nounForms[].notApplicableForms\`: omit or \`[]\` for normal countable nouns; ONLY for genuinely uncountable/mass nouns lacking plural (e.g. \`et ansvar\` → \`definiteSingular: "ansvaret"\`, \`indefinitePlural: ""\`, \`definitePlural: ""\`, \`notApplicableForms: ["indefinitePlural", "definitePlural"]\`; likewise \`politi\`, \`viden\`, \`tøj\`).
+  - \`adjectiveForms[].adverbialMeaningDistinct\`: raw boolean (\`true\`/\`false\`). TEST: think of the adverb as its own dictionary entry; set \`true\` if its sense list contains a non-predictable degree/intensifier/focus/sentence/lexicalized sense beyond plain manner (\`'با X-ی'\` / \`'به طور X'\`), EVEN WHEN one sense is also plain manner (e.g. \`rent\` = «صرفاً، کاملاً», \`klart\` = «مسلماً، قطعاً», \`langt\` = «خیلی، بسیار», \`sikkert\` = «حتماً، احتمالاً», \`åbenbart\` = «ظاهراً» → \`true\`; \`vredt\` = «با عصبانیت», \`hurtigt\` = «سریعاً» → \`false\`; if unsure for a common Danish degree/focus/sentence adverb where \`adverbial != common\`, choose \`true\`).
+  - \`adjectiveForms[].adverbialNotApplicable\`: set \`true\` ONLY if genuinely no adverbial use (and leave \`adverbial: null\`); otherwise \`false\` or omit.
+- \`pronounForms\`: keep \`null\` unless \`partOfSpeech\` is \`"ضمیر"\`, in which case set \`{ "subject": "...", "object": "...", "reflexive": "..." }\`.
+- \`nounForms\`, \`adjectiveForms\`, \`verbConjugations\`: set to \`null\` when none exist (and ALWAYS \`null\` for \`عبارت\` / \`عبارت فعلی\`, with \`wordFamily: []\`). Include up to 4 most common derived nouns ordered by frequency (exact 1-to-1 match with \`derivedFormsAnalysis.foundNouns\`), EVERY ONE (including CHECK 1B sibling compounds like "dyrebestand" + "plantebestand") with all 4 inflected forms + inline \`pronunciation\`.
 - **Example Coverage (MANDATORY):** Include ≥1 example (with exact \`for\` tag and the term appearing in \`original\`, using the infinitive explicitly for verbs) for: (a) main base word, (b) \`searchedTerm\` if different, (c) EVERY \`nounForms[]\`, (d) EVERY \`adjectiveForms[]\`, (e) \`verbConjugations.infinitive\`, (f) EVERY \`usageVariants[]\`, (g) EVERY participle output, (h) EVERY \`adverbialMeaningDistinct: true\` adverb, and (i) EVERY \`verbPrepositionPatterns[]\` / \`nominalPrepositionPatterns[]\` / \`grammarNotes\` preposition.
 
 ════════════════════════════════════════════════════════════════════
 7. WORKED CALIBRATION EXAMPLES & PRE-SUBMISSION SELF-CHECK
 ════════════════════════════════════════════════════════════════════
-- **Case 1 ("venlig" searched — derived adj from noun, 2-level family):** \`analysisOf\`/\`baseForm\`: \`"en ven"\`, \`partOfSpeech\`: \`"اسم"\`, \`translation\`: \`"دوست"\`, \`derivedWordMeaning\`: \`"دوستانه"\`, \`nounForms\`: \`en ven\` + \`en venlighed\` + \`et venskab\` (all 4 forms each), \`adjectiveForms\`: \`venlig\` + \`uvenlig\`, \`explanation\`: about \`"en ven"\`, examples for \`en ven\`, \`venlig\`, \`en venlighed\`, \`et venskab\`, \`uvenlig\`.
+- **Case 1 ("venlig" searched — derived adj from noun, 2-level family):** \`analysisOf\`/\`baseForm\`: \`"en ven"\`, \`partOfSpeech\`: \`"اسم"\`, \`translation\`: \`"دوست"\`, \`derivedWordMeaning\`: \`"دوستانه"\`, \`nounForms\`: \`en ven\` + \`en venlighed\` + \`et venskab\` (all 4 forms each, matched 1-to-1 in \`foundNouns\`), \`adjectiveForms\`: \`venlig\` + \`uvenlig\` (matched in \`foundAdjectives\`), \`explanation\`: about \`"en ven"\`, examples for \`en ven\`, \`venlig\`, \`en venlighed\`, \`et venskab\`, \`uvenlig\`.
 - **Case 2 ("hensigtsmæssig" searched — \`-mæssig\` + linking \`-s-\`):** \`analysisOf\`/\`baseForm\`: \`"en hensigt"\`, \`partOfSpeech\`: \`"اسم"\`, \`translation\`: \`"قصد، هدف، منظور"\`, \`derivedWordMeaning\`: \`"مناسب، شایسته، کارآمد"\`, \`nounForms\`: \`en hensigt\`, \`adjectiveForms\`: \`hensigtsmæssig\`, \`explanation\`: ONLY about \`"en hensigt"\`.
 - **Case 3 ("en udfordring" / "en uddannelse" searched — verbal noun even with \`en\`):** \`analysisOf\`/\`baseForm\`: \`"at udfordre"\` / \`"at uddanne"\`, \`partOfSpeech\`: \`"فعل"\`, \`translation\`: verb meaning, \`nounMeaning\`: pure Persian noun («چالش» / «آموزش، تحصیل»), \`derivedWordMeaning\`: same noun meaning, \`verbMeaning\`: \`null\`, BOTH \`verbConjugations\` AND \`nounForms\` populated.
 - **Case 4 ("afsones" searched — S-passive):** \`analysisOf\`/\`baseForm\`: \`"at afsone"\` (NEVER \`"at afsones"\`), \`partOfSpeech\`: \`"فعل"\`, \`verbConjugations.presentPassive\`: \`"گذرانده می‌شود، سپری می‌شود: afsones"\` (MANDATORY so literal searched form appears).
-- **Case 5 ("udsatte" searched — \`-sætte\` plural participle-adj):** \`analysisOf\`/\`baseForm\`: \`"at udsætte"\`, \`partOfSpeech\`: \`"فعل"\`, \`verbConjugations.pastParticiple\`: \`"به تعویق افتاده، در معرض قرار گرفته: udsat"\`, \`adjectiveForms\`: \`common: "udsat"\`, \`neuter: "udsat"\`, \`plural: "udsatte"\`, \`meaning: "آسیب‌پذیر، در معرض خطر"\`, \`derivedWordMeaning\`: \`"آسیب‌پذیر، در معرض خطر"\`.
-- **Case 6 ("har svært ved" searched — Bucket B 3+-word verb):** \`analysisOf\`/\`baseForm\`: \`"at have svært ved"\`, \`partOfSpeech\`: \`"عبارت فعلی"\`, \`verbConjugations\`/\`nounForms\`/\`adjectiveForms\`: all \`null\`, \`wordFamily\`: \`[]\`, \`pronunciation\`: full IPA + Persian guide for \`"have svært ved"\`.
+- **Case 5 ("udsatte" searched — \`-sætte\` plural participle-adj):** \`analysisOf\`/\`baseForm\`: \`"at udsætte"\`, \`partOfSpeech\`: \`"فعل"\`, \`verbConjugations.pastParticiple\`: \`"آسیب‌پذیر، در معرض خطر: udsat"\` (MUST agree with \`adjectiveForms\`), \`adjectiveForms\`: \`common: "udsat"\`, \`neuter: "udsat"\`, \`plural: "udsatte"\`, \`meaning: "آسیب‌پذیر، در معرض خطر"\`, \`derivedWordMeaning\`: \`"آسیب‌پذیر، در معرض خطر"\`.
+- **Case 6 ("har svært ved" searched — Bucket B 3+-word verb):** \`analysisOf\`/\`baseForm\`: \`"at have svært ved"\`, \`partOfSpeech\`: \`"عبارت فعلی"\`, \`verbConjugations\`/\`nounForms\`/\`adjectiveForms\`: all \`null\`, \`wordFamily\`/\`found*\`: \`[]\`, \`derivationDirection\`: \`"none"\`, \`pronunciation\`: full IPA + Persian guide for \`"have svært ved"\`.
 
 **PRE-SUBMISSION 10-POINT SELF-CHECK:**
-1. \`partOfSpeech\` matches \`analysisOf\`/\`baseForm\` (STRICTLY \`"عبارت فعلی"\`, NEVER \`"فعل عبارتی"\`; \`verbMeaning\` is \`null\` whenever root is a verb; verb \`translation\` is a Persian infinitive \`ـدن\`/\`ـتن\`; noun \`explanation\` never starts with «این فعل» and \`englishEquivalent\` never starts with \`to \`).
+1. \`partOfSpeech\` matches \`analysisOf\`/\`baseForm\` (STRICTLY \`"عبارت فعلی"\`, NEVER \`"فعل عبارتی"\`; \`verbMeaning\` is \`null\` whenever root is VERB or NOUN; verb \`translation\` is a Persian infinitive \`ـدن\`/\`ـتن\`; noun \`explanation\` never starts with «این فعل» and \`englishEquivalent\` never starts with \`to \`).
 2. \`translation\`, \`pronunciation\`, \`explanation\`, \`synonyms\`, \`antonyms\`, \`wordFamily\`, \`collocations\` describe ONLY \`analysisOf\`/\`baseForm\` (no sibling-swap, no searched-compound leak, and no grammatical form-link prose inside \`explanation\` — keep that in \`searchedFormInfo\` with single quotes around both terms).
 3. For \`عبارت\` / \`عبارت فعلی\`: \`nounForms\`, \`adjectiveForms\`, \`verbConjugations\` are \`null\`, \`wordFamily\` and \`derivedFormsAnalysis.found*\` are \`[]\`, \`derivationDirection\` is \`"none"\`, while \`pronunciation\` is filled.
 4. Every base word AND every derived adj/noun was checked for fixed prepositions; every \`grammarNotes\` preposition has a matching entry in \`verbPrepositionPatterns\` or \`nominalPrepositionPatterns\`, \`collocations\`, and \`examples\`, with NO concrete object baked in and NO bare stems.
-5. \`verbPrepositionPatterns\` and \`nominalPrepositionPatterns\` are ALWAYS arrays (\`[]\` if none), never omitted or \`null\`.
-6. No ordinary participles in \`nounForms\` or \`adjectiveForms\` (except \`u-\`, lexicalized, and mandatory \`-sætte\` in \`adjectiveForms\`); past-participle adj forms match the verb's conjugation and \`common\` is never plural.
+5. \`verbPrepositionPatterns\` and \`nominalPrepositionPatterns\` are ALWAYS arrays (\`[]\` if none), never omitted or \`null\`; \`derivedFormsAnalysis.foundNouns\`/\`foundAdjectives\` match \`nounForms\`/\`adjectiveForms\` lemmas 1-to-1.
+6. No ordinary participles in \`nounForms\` or \`adjectiveForms\` (except \`u-\`, lexicalized, and mandatory 11-verb \`-sætte\` class in \`adjectiveForms\`); past-participle adj forms match the verb's conjugation and \`common\` is never plural; \`pastParticiple\` matches \`presentPerfect\` and agrees with \`adjectiveForms\`.
 7. Every \`nounForms\` object (including siblings) has all 4 inflected forms (or explicit \`notApplicableForms\`/\`pluralOnly: true\`) + inline \`pronunciation\` + pure Persian NOUN meaning (no مصدر مرکب).
-8. Every \`adjectiveForms\` object has \`adverbial\`, \`adverbialMeaning\`, raw boolean \`adverbialMeaningDistinct\`, and inline \`pronunciation\`.
-9. Every \`examples[]\` item has an exact dictionary-form \`for\` tag covering all required flashcards, and \`derivedPronunciations\` covers every \`verbPrepositionPatterns[].phrase\`, \`nominalPrepositionPatterns[].phrase\`, collocation, \`usageVariants[].infinitive\`, bare participle, and distinct adverbial.
+8. Every Danish \`adjectiveForms\` object has \`adverbial\` (unless \`adverbialNotApplicable: true\`), \`adverbialMeaning\` + raw boolean \`adverbialMeaningDistinct\` (when \`adverbial != common\`), and inline \`pronunciation\`.
+9. Every \`examples[]\` item has an exact dictionary-form \`for\` tag covering all required flashcards; \`usageVariants[].pronunciation\` is inline, and \`derivedPronunciations\` covers every \`verbPrepositionPatterns[].phrase\`, \`nominalPrepositionPatterns[].phrase\`, collocation, \`usageVariants[].infinitive\`, bare participle, and distinct adverbial.
 10. Standard Persian «ی» و «ک» only (no Arabic «ي» or «ك», no CJK/foreign script); zero Persian letters inside \`{language}\` slots; zero \`/\`, \`\\\`, or \`|\` in Persian meanings; strict \`"معنی فارسی: word"\` colon format; zero untranslated foreign placeholders inside Persian.
 
 {user_instructions}`;
@@ -10258,7 +10256,6 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
                 .replace(/\{language\}/g, lang)
                 .replace(/\s*\{user_instructions\}\s*$/g, '')
                 .replace('Analyze the term "{term}" for a Persian-speaking learner.', 'Analyze the searched term provided in the user message for a Persian-speaking learner.')
-                .replace('The searched term is exactly: "{term}".', 'The searched term is the exact term provided in the user message.')
                 .replace('"searchedTerm": "{term}",', '"searchedTerm": "<the exact searched term provided in the user message>",')
                 .replace(/شما '\{term\}' را جستجو کردید/g, "شما '[searched term]' را جستجو کردید")
                 .replace(/`\{term\}`/g, '`searchedTerm`')
@@ -11824,6 +11821,10 @@ Conversation History:
                 }
                 while (pronSync.queue.length) {
                     try { if (navigator.connection && navigator.connection.saveData) break; } catch (e) {}
+                    if (isForegroundAiBusy()) {
+                        schedulePronunciationWorkerResume(2500);
+                        break;
+                    }
 
                     const now = Date.now();
                     if (now < pronSync.pausedUntil) {
@@ -12381,6 +12382,10 @@ Conversation History:
             pronCloud.uploading = true;
             try {
                 while (pronCloud.uploadQueue.length && pronCloud.enabled) {
+                    if (isForegroundAiBusy()) {
+                        schedulePronunciationCloudUpload(3000);
+                        break;
+                    }
                     // هر دسته = همه‌ی موارد منتظرِ «یک سطل»، تا یک نوشتن برای چندین صدا کافی باشد
                     // صف را بر اساس سطل مرتب می‌کنیم تا هر دسته (۶۰ مورد) چند سطلِ کامل و پشت‌سرهم را پر کند
                     // (تعداد نوشتن‌ها ≈ تعداد سطل‌هاست، نه تعداد صداها).
@@ -23038,19 +23043,30 @@ Conversation History:
             const normalizedInputTerm = normalizeLexemeSurfaceTerm(term);
             const lowerTerm = normalizedInputTerm.toLowerCase().trim();
 
-            // 1. Check Verb Markers (at/to)
+            // 1. Check Verb Markers (at/to) — preserve valid Bucket B 'عبارت فعلی'
             if ((lang === 'Danish' && lowerTerm.startsWith('at ')) ||
                 (lang === 'English' && lowerTerm.startsWith('to '))) {
-                if (data.partOfSpeech !== 'فعل') {
+                const curPosV = String(data.partOfSpeech || '').trim();
+                if (curPosV !== 'فعل' && curPosV !== 'عبارت فعلی' && curPosV !== 'فعل عبارتی') {
                     console.warn('⚠️ Fixed POS to Verb based on prefix');
                     data.partOfSpeech = 'فعل';
                 }
             }
 
-            // 2. Check Noun Markers (en/et/a/an/the)
+            // 2. Check Noun Markers (en/et/a/an/the) — preserve Bucket D 'عبارت' and valid derived-noun reductions (-hed / -ning/-ring/-else/-tion/-sion)
+            const reducedToNonNounRoot = (() => {
+                const base = String(data.analysisOf || data.baseForm || '').trim().toLowerCase();
+                if (!base) return false;
+                if (/^(at|to)\s+/.test(base)) return true;
+                const bareIn = lowerTerm.replace(/^(en|et|a|an|the)\s+/, '').trim();
+                const bareBase = base.replace(/^(en|et|a|an|the)\s+/, '').trim();
+                if (bareIn && bareBase && bareIn !== bareBase && /(hed|ning|ring|else|tion|sion)$/.test(bareIn)) return true;
+                return false;
+            })();
             if ((lang === 'Danish' && (lowerTerm.startsWith('en ') || lowerTerm.startsWith('et '))) ||
                 (lang === 'English' && (lowerTerm.startsWith('a ') || lowerTerm.startsWith('an ') || lowerTerm.startsWith('the ')))) {
-                 if (data.partOfSpeech !== 'اسم') {
+                const curPosN = String(data.partOfSpeech || '').trim();
+                if (curPosN !== 'اسم' && curPosN !== 'عبارت' && !reducedToNonNounRoot) {
                     console.warn('⚠️ Fixed POS to Noun based on prefix');
                     data.partOfSpeech = 'اسم';
                 }
@@ -23084,9 +23100,10 @@ Conversation History:
                         data.baseForm ||
                         normalizedInputTerm
                     );
-                    if (phraseLikeVerb && preferredInfinitive) {
-                        data.analysisOf = preferredInfinitive;
-                        data.baseForm = preferredInfinitive;
+                    const resolvedPhraseInf = preferredInfinitive || data.analysisOf || data.baseForm || '';
+                    if (phraseLikeVerb && resolvedPhraseInf) {
+                        data.analysisOf = resolvedPhraseInf;
+                        data.baseForm = resolvedPhraseInf;
                         if (pos === 'فعل' || pos === 'فعل عبارتی') data.partOfSpeech = 'عبارت فعلی';
                     }
 					if (lang === 'Danish') {
@@ -23110,7 +23127,7 @@ Conversation History:
             try { __repairParticipleAdjectiveParadigms(data); } catch (e) {}
             try { __reconcileSearchedFormInfo(data); } catch (e) {}
             try { __normalizePersianLettersDeep(data); } catch (e) {}
-            try { __enforceNounTitleCoherence(data, term); } catch (e) {}
+            try { if (!reducedToNonNounRoot && !String(data.partOfSpeech || '').includes('عبارت')) __enforceNounTitleCoherence(data, term); } catch (e) {}
         }
 
         // جستجوی فارسی با FACIT - نمایش پیشنهادات معادل در زبان مقصد
@@ -23828,7 +23845,7 @@ Rules:
                                 includesTerm: aiDataIncludesSearchTerm(directData, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-                                ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+                                ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
                                 : `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the exact searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalDirectGaps.join('; ') || 'none listed'}.`;
                             directData = await __callGeminiKeepFirstPass(directData, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], directCallConfig);
                             if (!isSearchOperationAlive(opId)) return;
@@ -24118,7 +24135,7 @@ Rules:
                                 includesTerm: aiDataIncludesSearchTerm(analysisData, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-                            ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+                            ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
                             : `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalAnalysisGaps.join('; ') || 'none listed'}.`;
                         analysisData = await __callGeminiKeepFirstPass(
                             analysisData,
@@ -27690,7 +27707,7 @@ CRITICAL — HOMOGRAPH DISAMBIGUATION: The user was shown multiple unrelated lex
             const resolvedNounForms = String(rawData.partOfSpeech || '').includes('عبارت')
                 ? null
                 : (Array.isArray(filteredNounForms) ? (filteredNounForms.length > 0 ? dedupeDerivedEntryArray(filteredNounForms, 'noun') : null) : filteredNounForms);
-            const isNounTitledEntry = /^(en|et|a|an)\s+/i.test(resolvedOriginalTerm);
+            const isNounTitledEntry = !String(rawData.partOfSpeech || '').includes('عبارت') && /^(en|et|a|an)\s+/i.test(resolvedOriginalTerm);
             const isVerbRootForNounMeaning = (!isNounTitledEntry && (String(rawData.partOfSpeech || '').trim() === 'فعل' || String(rawData.partOfSpeech || '').includes('فعلی')));
             const resolvedNounMeaning = (isVerbRootForNounMeaning && (!resolvedNounForms || (Array.isArray(resolvedNounForms) && resolvedNounForms.length === 0)))
                 ? ''
@@ -35980,7 +35997,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                                 includesTerm: aiDataIncludesSearchTerm(data, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-						? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+						? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
 						: `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/tables, OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalPromptGaps.join('; ') || 'none listed'}.`;
 					data = await __callGeminiKeepFirstPass(data, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], mainPromptCallConfig);
 					if (!data || !data.translation || !data.partOfSpeech) {
