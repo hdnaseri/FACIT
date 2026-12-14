@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.21"></script>
+    <script src="api-utils-v2.js?v=15.0.22"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.21';
+        const APP_VERSION = '15.0.22';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -13972,6 +13972,17 @@ Conversation History:
                         }
                     });
 
+                    if (Object.prototype.hasOwnProperty.call(entry, 'presentPassive') && typeof entry.presentPassive === 'string') {
+                        const rawPassive = entry.presentPassive.trim();
+                        if (rawPassive && rawPassive.includes(':')) {
+                            const barePassive = String(splitMeaningPairSmart(rawPassive)?.word || '').trim();
+                            if (barePassive && !/[\u0600-\u06FF]/.test(barePassive) && barePassive !== rawPassive) {
+                                nextEntry.presentPassive = barePassive;
+                                localChanged = true;
+                            }
+                        }
+                    }
+
                     ['presentParticipleMeaning', 'pastParticipleMeaning', 'meaning'].forEach((key) => {
                         if (!Object.prototype.hasOwnProperty.call(entry, key)) return;
                         const sanitizedValue = normalizeCompactPersianMeaningText(entry[key]);
@@ -14299,6 +14310,16 @@ Conversation History:
                             pushPrefixes(val);
                             const str = stripDanishArticles(val);
                             if (str) pushPrefixes(str);
+                            if (val.includes(':')) {
+                                try {
+                                    const pairWord = String(splitMeaningPairSmart(val)?.word || '').trim();
+                                    if (pairWord) {
+                                        pushPrefixes(pairWord);
+                                        const strippedPairWord = stripDanishArticles(pairWord);
+                                        if (strippedPairWord) pushPrefixes(strippedPairWord);
+                                    }
+                                } catch (e) {}
+                            }
                         } else if (Array.isArray(val)) {
                             val.forEach(v => extractAndPush(v));
                         } else if (val && typeof val === 'object') {
@@ -28638,6 +28659,7 @@ CRITICAL — HOMOGRAPH DISAMBIGUATION: The user was shown multiple unrelated lex
                 addForm(vc.past);
                 addForm(vc.presentPerfect);
                 addForm(vc.imperative);
+                addForm(vc.presentPassive);
                 addForm(vc.presentParticiple);
                 addForm(vc.pastParticiple);
             } catch (e) {}
@@ -32163,7 +32185,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
             // اما اول چک می‌کنیم آیا در فرم‌های کلمه اصلی است یا نه
             const nounSearchKeys = ['indefiniteSingular', 'definiteSingular', 'indefinitePlural', 'definitePlural', 'word'];
             const adjectiveSearchKeys = ['common', 'neuter', 'plural', 'adverbial', 'comparative', 'superlative', 'word', 'positive', 'form'];
-            const verbSearchKeys = ['infinitive', 'present', 'past', 'presentPerfect', 'imperative', 'presentParticiple', 'pastParticiple', 'word'];
+            const verbSearchKeys = ['infinitive', 'present', 'past', 'presentPerfect', 'imperative', 'presentPassive', 'presentParticiple', 'pastParticiple', 'word'];
 
             if (preferVerbRootResolution) {
                 if (!foundDerivedBase && Array.isArray(data.verbConjugations)) foundDerivedBase = findInForms(data.verbConjugations, verbSearchKeys, ['infinitive', 'word']);
@@ -33880,13 +33902,19 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				const shouldShowSearchedPassiveRow = (rawPassive) => {
 					const passiveWord = extractBarePassiveWord(rawPassive);
 					if (!passiveWord) return false;
-					if (typeof __isOpenedWithTermMatch === 'function' && __isOpenedWithTermMatch(passiveWord)) return true;
-					// Also show in freshly-searched unsaved temp view (renderTempWordView) when user literally searched the S-passive form
-					if (!wordData?.id && data?.searchedTerm) {
-						const searchedBare = __tickStrictNormalize(String(data.searchedTerm).replace(/^(at|to)\s+/i, '').trim());
-						if (searchedBare && searchedBare === __tickStrictNormalize(passiveWord)) return true;
-					}
-					return false;
+					const passiveNorm = __tickStrictNormalize(passiveWord);
+					if (!passiveNorm) return false;
+					// Only show when the user explicitly opened/searched this S-passive form:
+					// - Saved words (wordData.id): require transient __openedWithTerm (so normal opens from
+					//   word list or flashcards never leak the passive row even if originally created from it).
+					// - Global / unsaved temp views (!wordData.id): accept __openedWithTerm or data.searchedTerm.
+					const activeSearchRaw = wordData?.id
+						? String(wordData?.__openedWithTerm || '').trim()
+						: String(wordData?.__openedWithTerm || data?.searchedTerm || '').trim();
+					if (!activeSearchRaw) return false;
+					const cleanedSearch = extractBarePassiveWord(activeSearchRaw).replace(/^(at|to)\s+/i, '').trim();
+					const searchedNorm = __tickStrictNormalize(cleanedSearch);
+					return !!(searchedNorm && searchedNorm === passiveNorm);
 				};
 				const renderVerbDerivedTable = (items, title, isDerivedStyle = true) => {
 					if (!items || items.length === 0) return '';
@@ -36374,7 +36402,8 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
             const combinedData = {
                 originalTerm: cleanData.analysisOf || cleanData.baseForm || term,
                 aiData: { ...cleanData, searchedTerm: term },
-                promptVersion: cleanData.promptVersion || PROMPT_VERSION
+                promptVersion: cleanData.promptVersion || PROMPT_VERSION,
+                __openedWithTerm: String(term || '').trim()
             };
 			const termToSpeak = cleanData.analysisOf || cleanData.baseForm || term;
             try {
@@ -58664,6 +58693,8 @@ Return a JSON object: {
 
                 const checkForms = (forms) => {
                     if (!forms) return false;
+                    if (Array.isArray(forms)) return forms.some(item => checkForms(item));
+                    if (typeof forms !== 'object') return false;
                     for (const key in forms) {
                         const val = forms[key];
                         if (typeof val === 'string') {
@@ -58671,6 +58702,13 @@ Return a JSON object: {
                             const tokens = normVal.split(/\s+/);
                             if (tokens.includes(normalizedQuery) || tokens.includes(strippedQuery)) {
                                 return true;
+                            }
+                            if (val.includes(':')) {
+                                const pairWord = String(splitMeaningPairSmart(val)?.word || '').trim();
+                                const normPair = normalizeText(pairWord);
+                                if (normPair && (normPair === normalizedQuery || normPair === strippedQuery || normPair.split(/\s+/).includes(normalizedQuery))) {
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -59045,37 +59083,20 @@ Return a JSON object: {
                 }
 
                 if (verbConjugations) {
-                    for (const key in verbConjugations) {
-                        if (typeof verbConjugations[key] === 'string') {
-                            if (key === 'presentParticipleMeaning' || key === 'pastParticipleMeaning') continue;
-                            const rawValue = verbConjugations[key];
-                            const displayValue = (key === 'presentParticiple' || key === 'pastParticiple' || key === 'presentPassive') ? (splitMeaningPair(rawValue).word || rawValue) : rawValue;
-                            const form = normalizeText(displayValue);
-                            const formStripped = stripDanishArticles(displayValue);
+                    const verbConjList = Array.isArray(verbConjugations) ? verbConjugations : [verbConjugations];
+                    for (const vcEntry of verbConjList) {
+                        if (!vcEntry || typeof vcEntry !== 'object') continue;
+                        for (const key in vcEntry) {
+                            if (typeof vcEntry[key] === 'string') {
+                                if (key === 'presentParticipleMeaning' || key === 'pastParticipleMeaning' || key === 'verbMeaning' || key === 'meaning') continue;
+                                const rawValue = vcEntry[key];
+                                const displayValue = (key === 'presentParticiple' || key === 'pastParticiple' || key === 'presentPassive') ? (splitMeaningPair(rawValue).word || rawValue).trim() : rawValue;
+                                const form = normalizeText(displayValue);
+                                const formStripped = stripDanishArticles(displayValue);
 
-                            if (form !== wordNorm && formStripped !== wordStripped) {
-                                const isDerived = !isVerbPos(word.aiData.partOfSpeech);
-                                const displayTermForMatch = (isDerived && verbConjugations.infinitive) ? verbConjugations.infinitive : baseWordTerm;
-                                index.push({
-                                    type: 'inflected',
-                                    word: word,
-                                    matchedForm: displayValue,
-                                    displayTerm: displayTermForMatch,
-                                    openWordId: word.id,
-                                    formType: key,
-                                    searchableNorm: form,
-                                    searchableStripped: formStripped,
-                                    ...(isDerived ? {
-                                        autocompleteType: 'derived',
-                                        rootWord: word.originalTerm,
-                                        derivedMeaning: (typeof verbConjugations.verbMeaning === 'string') ? verbConjugations.verbMeaning : ''
-                                    } : {})
-                                });
-                            } else if (key.includes('Perfect') || key.includes('perfect')) {
-                                const parts = form.split(' ');
-                                if (parts.length > 1 && parts[1] !== wordNorm && parts[1] !== wordStripped) {
+                                if (form !== wordNorm && formStripped !== wordStripped) {
                                     const isDerived = !isVerbPos(word.aiData.partOfSpeech);
-                                    const displayTermForMatch = (isDerived && verbConjugations.infinitive) ? verbConjugations.infinitive : baseWordTerm;
+                                    const displayTermForMatch = (isDerived && vcEntry.infinitive) ? vcEntry.infinitive : baseWordTerm;
                                     index.push({
                                         type: 'inflected',
                                         word: word,
@@ -59083,14 +59104,35 @@ Return a JSON object: {
                                         displayTerm: displayTermForMatch,
                                         openWordId: word.id,
                                         formType: key,
-                                        searchableNorm: parts[1],
-                                        searchableStripped: stripDanishArticles(parts[1]),
+                                        searchableNorm: form,
+                                        searchableStripped: formStripped,
                                         ...(isDerived ? {
                                             autocompleteType: 'derived',
                                             rootWord: word.originalTerm,
-                                            derivedMeaning: (typeof verbConjugations.verbMeaning === 'string') ? verbConjugations.verbMeaning : ''
+                                            derivedMeaning: (typeof vcEntry.verbMeaning === 'string') ? vcEntry.verbMeaning : ((typeof vcEntry.meaning === 'string') ? vcEntry.meaning : '')
                                         } : {})
                                     });
+                                } else if (key.includes('Perfect') || key.includes('perfect')) {
+                                    const parts = form.split(' ');
+                                    if (parts.length > 1 && parts[1] !== wordNorm && parts[1] !== wordStripped) {
+                                        const isDerived = !isVerbPos(word.aiData.partOfSpeech);
+                                        const displayTermForMatch = (isDerived && vcEntry.infinitive) ? vcEntry.infinitive : baseWordTerm;
+                                        index.push({
+                                            type: 'inflected',
+                                            word: word,
+                                            matchedForm: displayValue,
+                                            displayTerm: displayTermForMatch,
+                                            openWordId: word.id,
+                                            formType: key,
+                                            searchableNorm: parts[1],
+                                            searchableStripped: stripDanishArticles(parts[1]),
+                                            ...(isDerived ? {
+                                                autocompleteType: 'derived',
+                                                rootWord: word.originalTerm,
+                                                derivedMeaning: (typeof vcEntry.verbMeaning === 'string') ? vcEntry.verbMeaning : ((typeof vcEntry.meaning === 'string') ? vcEntry.meaning : '')
+                                            } : {})
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -59393,56 +59435,37 @@ Return a JSON object: {
 
                     // Check verb conjugations
                     if (verbConjugations) {
-                        for (const key in verbConjugations) {
-                            if (typeof verbConjugations[key] === 'string') {
-                                if (key === 'presentParticipleMeaning' || key === 'pastParticipleMeaning') continue;
-                                const rawValue = verbConjugations[key];
-                                const isParticipleKey = (key === 'presentParticiple' || key === 'pastParticiple');
-                                const displayValue = isParticipleKey ? (splitMeaningPair(rawValue).word || rawValue) : rawValue;
-                                if (queryHasPersian && /[\u0600-\u06FF]/.test(String(displayValue || ''))) continue;
-                                const form = normalizeText(displayValue);
-                                const formStripped = stripDanishArticles(displayValue);
+                        const verbConjList = Array.isArray(verbConjugations) ? verbConjugations : [verbConjugations];
+                        for (const vcEntry of verbConjList) {
+                            if (!vcEntry || typeof vcEntry !== 'object') continue;
+                            for (const key in vcEntry) {
+                                if (typeof vcEntry[key] === 'string') {
+                                    if (key === 'presentParticipleMeaning' || key === 'pastParticipleMeaning' || key === 'verbMeaning' || key === 'meaning') continue;
+                                    const rawValue = vcEntry[key];
+                                    const isParticipleKey = (key === 'presentParticiple' || key === 'pastParticiple');
+                                    const isPassiveKey = (key === 'presentPassive');
+                                    const displayValue = (isParticipleKey || isPassiveKey) ? (splitMeaningPair(rawValue).word || rawValue).trim() : rawValue;
+                                    if (queryHasPersian && /[\u0600-\u06FF]/.test(String(displayValue || ''))) continue;
+                                    const form = normalizeText(displayValue);
+                                    const formStripped = stripDanishArticles(displayValue);
 
-                                if (form !== wordNorm && formStripped !== wordStripped && matchesAutocompleteValue(displayValue)) {
+                                    if (form !== wordNorm && formStripped !== wordStripped && matchesAutocompleteValue(displayValue)) {
 
-                                    // تشخیص فعل مشتق — صفت فاعلی (presentParticiple) و اسم
-                                    // مفعول (pastParticiple) همیشه به‌عنوان مشتقِ فعل پایه در
-                                    // نظر گرفته می‌شن (حتی وقتی خودِ کلمه‌ی سرچ‌شده یک فعله)،
-                                    // چون از نظر کاربر و دستوری، یک کلمه‌ی مستقل با معنای خاص
-                                    // خودشن، نه فقط یک صرفِ ساده‌ی فعل. قبلاً این‌ها فقط وقتی
-                                    // کلمه‌ی مبنا خودش فعل نبود «مشتق» حساب می‌شدن، برای همین
-                                    // با سرچِ «dannende» به‌جای خودِ صفت فاعلی، فقط ریشه‌ی
-                                    // «at danne» نمایش داده می‌شد.
-                                    const isDerived = isParticipleKey || !isVerbishWord(word);
-                                    const displayTermForMatch = isParticipleKey
-                                        ? displayValue
-                                        : ((isDerived && verbConjugations.infinitive) ? verbConjugations.infinitive : baseWordTerm);
-                                    const participleMeaning = isParticipleKey
-                                        ? (typeof verbConjugations[key + 'Meaning'] === 'string' ? verbConjugations[key + 'Meaning'] : '')
-                                        : '';
-
-                                    if (!inflectedMatches.some(m => m.word.id === word.id && m.matchedForm === displayValue)) {
-                                        inflectedMatches.push({
-                                            word,
-                                            matchedForm: displayValue,
-                                            displayTerm: displayTermForMatch,
-                                            openWordId: word.id,
-                                            formType: key,
-                                            ...(isDerived ? {
-                                                autocompleteType: 'derived',
-                                                rootWord: word.originalTerm,
-                                                derivedMeaning: participleMeaning || (typeof verbConjugations.verbMeaning === 'string' ? verbConjugations.verbMeaning : '')
-                                            } : {})
-                                        });
-                                    }
-                                }
-                                else if (key.includes('Perfect') || key.includes('perfect')) {
-                                    const parts = form.split(' ');
-                                    if (parts.length > 1 && parts[1] !== wordNorm && parts[1] !== wordStripped &&
-                                        matchesAutocompleteValue(parts[1])) {
-
-                                        const isDerived = !isVerbishWord(word);
-                                        const displayTermForMatch = (isDerived && verbConjugations.infinitive) ? verbConjugations.infinitive : baseWordTerm;
+                                        // تشخیص فعل مشتق — صفت فاعلی (presentParticiple) و اسم
+                                        // مفعول (pastParticiple) همیشه به‌عنوان مشتقِ فعل پایه در
+                                        // نظر گرفته می‌شن (حتی وقتی خودِ کلمه‌ی سرچ‌شده یک فعله)،
+                                        // چون از نظر کاربر و دستوری، یک کلمه‌ی مستقل با معنای خاص
+                                        // خودشن، نه فقط یک صرفِ ساده‌ی فعل. قبلاً این‌ها فقط وقتی
+                                        // کلمه‌ی مبنا خودش فعل نبود «مشتق» حساب می‌شدن، برای همین
+                                        // با سرچِ «dannende» به‌جای خودِ صفت فاعلی، فقط ریشه‌ی
+                                        // «at danne» نمایش داده می‌شد.
+                                        const isDerived = isParticipleKey || !isVerbishWord(word);
+                                        const displayTermForMatch = isParticipleKey
+                                            ? displayValue
+                                            : ((isDerived && vcEntry.infinitive) ? vcEntry.infinitive : baseWordTerm);
+                                        const participleMeaning = isParticipleKey
+                                            ? (typeof vcEntry[key + 'Meaning'] === 'string' ? vcEntry[key + 'Meaning'] : '')
+                                            : '';
 
                                         if (!inflectedMatches.some(m => m.word.id === word.id && m.matchedForm === displayValue)) {
                                             inflectedMatches.push({
@@ -59454,9 +59477,33 @@ Return a JSON object: {
                                                 ...(isDerived ? {
                                                     autocompleteType: 'derived',
                                                     rootWord: word.originalTerm,
-                                                    derivedMeaning: (typeof verbConjugations.verbMeaning === 'string') ? verbConjugations.verbMeaning : ''
+                                                    derivedMeaning: participleMeaning || (typeof vcEntry.verbMeaning === 'string' ? vcEntry.verbMeaning : ((typeof vcEntry.meaning === 'string') ? vcEntry.meaning : ''))
                                                 } : {})
                                             });
+                                        }
+                                    }
+                                    else if (key.includes('Perfect') || key.includes('perfect')) {
+                                        const parts = form.split(' ');
+                                        if (parts.length > 1 && parts[1] !== wordNorm && parts[1] !== wordStripped &&
+                                            matchesAutocompleteValue(parts[1])) {
+
+                                            const isDerived = !isVerbishWord(word);
+                                            const displayTermForMatch = (isDerived && vcEntry.infinitive) ? vcEntry.infinitive : baseWordTerm;
+
+                                            if (!inflectedMatches.some(m => m.word.id === word.id && m.matchedForm === displayValue)) {
+                                                inflectedMatches.push({
+                                                    word,
+                                                    matchedForm: displayValue,
+                                                    displayTerm: displayTermForMatch,
+                                                    openWordId: word.id,
+                                                    formType: key,
+                                                    ...(isDerived ? {
+                                                        autocompleteType: 'derived',
+                                                        rootWord: word.originalTerm,
+                                                        derivedMeaning: (typeof vcEntry.verbMeaning === 'string') ? vcEntry.verbMeaning : ((typeof vcEntry.meaning === 'string') ? vcEntry.meaning : '')
+                                                    } : {})
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -61026,7 +61073,11 @@ Return a JSON object: {
                     else if (sugg.type === 'global_db') {
                         dataAttrs += ` data-source-type="global_db"`;
                         if (sugg.lookupTerm) dataAttrs += ` data-lookup-term="${escapeHtml(sugg.lookupTerm)}"`;
-                        icon = `<i class="fa fa-clone ${sugg.isDerivedGlobal ? 'text-gray-500 dark:text-gray-400' : 'text-black dark:text-white'} mr-4"></i>`;
+                        if (sugg.isInflectedGlobal) {
+                            icon = `<i class="fa fa-exchange-alt text-black dark:text-white mr-4"></i>`;
+                        } else {
+                            icon = `<i class="fa fa-clone ${sugg.isDerivedGlobal ? 'text-gray-500 dark:text-gray-400' : 'text-black dark:text-white'} mr-4"></i>`;
+                        }
                     }
                     else {
                         icon = `<i class="fa fa-history text-gray-400 mr-4"></i>`;
@@ -61129,12 +61180,16 @@ Return a JSON object: {
                                     const originalTerm = String(data?.originalTerm || '').trim();
                                     if (!originalTerm) return;
 
-                                    const candidateTerms = [];
-                                    const pushCandidate = (value) => {
+                                    const candidateEntries = [];
+                                    const pushCandidate = (value, opts = {}) => {
                                         const t = String(value || '').trim();
                                         if (!t) return;
-                                        if (!matchesAutocompleteValue(t)) return;
-                                        candidateTerms.push(t);
+                                        if (!opts.skipDisplayMatch && !matchesAutocompleteValue(t)) return;
+                                        candidateEntries.push({
+                                            term: t,
+                                            matchedForm: String(opts.matchedForm || '').trim(),
+                                            isInflected: !!opts.isInflected
+                                        });
                                     };
 
                                     pushCandidate(originalTerm);
@@ -61151,20 +61206,36 @@ Return a JSON object: {
                                                         if (b && b !== '-') { base = b; break; }
                                                     }
                                                     for (const [k, v] of Object.entries(item)) {
-                                                        if (k === 'meaning' || typeof v !== 'string') continue;
-                                                        const raw = String(v || '').trim();
-                                                        if (!raw || raw === '-') continue;
-                                                        if (matchesAutocompleteValue(raw)) pushCandidate(base || raw);
+                                                        if (k === 'meaning' || k === 'presentParticipleMeaning' || k === 'pastParticipleMeaning' || k === 'verbMeaning' || typeof v !== 'string') continue;
+                                                        const raw0 = String(v || '').trim();
+                                                        if (!raw0 || raw0 === '-') continue;
+                                                        const isPairKey = (k === 'presentParticiple' || k === 'pastParticiple' || k === 'presentPassive');
+                                                        const cleanRaw = isPairKey ? (splitMeaningPair(raw0).word || raw0).trim() : raw0;
+                                                        if (!cleanRaw || cleanRaw === '-') continue;
+                                                        if (matchesAutocompleteValue(cleanRaw)) {
+                                                            const isParticiple = (k === 'presentParticiple' || k === 'pastParticiple');
+                                                            const targetTerm = isParticiple ? cleanRaw : (base || cleanRaw);
+                                                            const isInflectedForm = !isParticiple && stripDanishArticles(targetTerm) !== stripDanishArticles(cleanRaw);
+                                                            pushCandidate(targetTerm, { matchedForm: cleanRaw, isInflected: isInflectedForm, skipDisplayMatch: true });
+                                                        }
                                                     }
                                                 }
                                                 return;
                                             }
                                             if (typeof forms === 'object') {
                                                 for (const [k, v] of Object.entries(forms)) {
-                                                    if (k === 'meaning' || typeof v !== 'string') continue;
-                                                    const raw = String(v || '').trim();
-                                                    if (!raw || raw === '-') continue;
-                                                    if (matchesAutocompleteValue(raw)) pushCandidate(originalTerm);
+                                                    if (k === 'meaning' || k === 'presentParticipleMeaning' || k === 'pastParticipleMeaning' || k === 'verbMeaning' || typeof v !== 'string') continue;
+                                                    const raw0 = String(v || '').trim();
+                                                    if (!raw0 || raw0 === '-') continue;
+                                                    const isPairKey = (k === 'presentParticiple' || k === 'pastParticiple' || k === 'presentPassive');
+                                                    const cleanRaw = isPairKey ? (splitMeaningPair(raw0).word || raw0).trim() : raw0;
+                                                    if (!cleanRaw || cleanRaw === '-') continue;
+                                                    if (matchesAutocompleteValue(cleanRaw)) {
+                                                        const isParticiple = (k === 'presentParticiple' || k === 'pastParticiple');
+                                                        const targetTerm = isParticiple ? cleanRaw : originalTerm;
+                                                        const isInflectedForm = !isParticiple && stripDanishArticles(targetTerm) !== stripDanishArticles(cleanRaw);
+                                                        pushCandidate(targetTerm, { matchedForm: cleanRaw, isInflected: isInflectedForm, skipDisplayMatch: true });
+                                                    }
                                                 }
                                             }
                                         };
@@ -61172,15 +61243,33 @@ Return a JSON object: {
                                         scanForms(ai.nounForms, ['indefiniteSingular', 'word']);
                                         scanForms(ai.adjectiveForms, ['common', 'word', 'positive']);
                                         scanForms(ai.verbConjugations, ['infinitive', 'word']);
+                                        if (ai.verbConjugations) {
+                                            for (const variant of getVerbUsageVariantEntries(ai.verbConjugations)) {
+                                                const vDisp = String(variant.display || variant.infinitive || '').trim();
+                                                if (vDisp && matchesAutocompleteValue(vDisp)) {
+                                                    pushCandidate(vDisp, { matchedForm: vDisp, isInflected: false, skipDisplayMatch: true });
+                                                }
+                                            }
+                                        }
                                     }
 
                                     const uniqueCandidates = [];
-                                    const seenCandidateTerms = new Set();
-                                    for (const c of candidateTerms) {
-                                        const k = normalizeText(c);
-                                        if (!k || seenCandidateTerms.has(k)) continue;
-                                        seenCandidateTerms.add(k);
-                                        uniqueCandidates.push(c);
+                                    const candidateIdxByNorm = new Map();
+                                    for (const c of candidateEntries) {
+                                        const k = normalizeText(c.term);
+                                        if (!k) continue;
+                                        const existingIdx = candidateIdxByNorm.get(k);
+                                        if (existingIdx === undefined) {
+                                            candidateIdxByNorm.set(k, uniqueCandidates.length);
+                                            uniqueCandidates.push({ ...c });
+                                        } else if (c.matchedForm) {
+                                            const prev = uniqueCandidates[existingIdx];
+                                            if (prev.isInflected && c.isInflected) {
+                                                prev.matchedForm = pickBetterFormMatch(prev.matchedForm, c.matchedForm);
+                                            } else if (!prev.matchedForm && __isExactNeedleMatch(c.matchedForm)) {
+                                                prev.matchedForm = c.matchedForm;
+                                            }
+                                        }
                                     }
 
                                     const matchedLocalWord = localWordsCache.find(localWord => {
@@ -61199,7 +61288,8 @@ Return a JSON object: {
                                     });
 
                                     if (matchedLocalWord) {
-                                        uniqueCandidates.forEach(displayTerm => {
+                                        uniqueCandidates.forEach(cand => {
+                                            const displayTerm = cand.term;
                                             const dtKey = stripDanishArticles(displayTerm);
                                             if (dtKey && combined.some(c => c.wordId === matchedLocalWord.id && stripDanishArticles(c.term) === dtKey)) return;
                                             const hasOwnMarker = /^(at|en|et)\s+/i.test(displayTerm);
@@ -61209,8 +61299,9 @@ Return a JSON object: {
                                             const isRootCandidate = stripDanishArticles(displayTerm) === stripDanishArticles(matchedLocalWord.originalTerm || '');
                                             const itemObj = isRootCandidate ? {
                                                 term,
-                                                type: 'bank',
+                                                type: cand.isInflected ? 'inflected' : 'bank',
                                                 wordId: matchedLocalWord.id,
+                                                ...(cand.matchedForm ? { matchedForm: cand.matchedForm } : {}),
                                                 translation: matchedLocalWord.aiData?.translation || '',
                                                 originalTerm: displayTerm,
                                                 keepMarker: true
@@ -61218,7 +61309,7 @@ Return a JSON object: {
                                                 term,
                                                 type: 'derived',
                                                 wordId: matchedLocalWord.id,
-                                                matchedForm: displayTerm,
+                                                matchedForm: cand.matchedForm || displayTerm,
                                                 rootWord: matchedLocalWord.originalTerm || '',
                                                 translation: matchedLocalWord.aiData?.translation || '',
                                                 originalTerm: displayTerm,
@@ -61229,7 +61320,8 @@ Return a JSON object: {
                                         return;
                                     }
 
-                                    uniqueCandidates.forEach(displayTerm => {
+                                    uniqueCandidates.forEach(cand => {
+                                        const displayTerm = cand.term;
                                         const termKey = stripDanishArticles(displayTerm) || normalizeText(displayTerm);
                                         if (!termKey || globalMatchesByTerm.has(termKey)) return;
                                         const isDerivedGlobal = (() => {
@@ -61251,7 +61343,9 @@ Return a JSON object: {
                                             translation: data?.aiData?.translation || '',
                                             originalTerm: displayTerm,
                                             lookupTerm: originalTerm,
+                                            ...(cand.matchedForm ? { matchedForm: cand.matchedForm } : {}),
                                             isDerivedGlobal,
+                                            isInflectedGlobal: !!cand.isInflected && !isDerivedGlobal,
                                             keepMarker: hasOwnMarker ? true : !isDerivedGlobal
                                         };
                                         globalMatchesByTerm.set(termKey, itemObj);
