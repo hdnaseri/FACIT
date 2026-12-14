@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.10"></script>
+    <script src="api-utils-v2.js?v=15.0.11"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.10';
+        const APP_VERSION = '15.0.11';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -24294,15 +24294,282 @@ Conversation History:
             try { if (excludeWordId) __tombRemoved += __enforceSharedOwnershipOnData(data, excludeWordId); } catch (e) {}
             return __tombRemoved + __applyFreshDerivedDedupeCore(data, term, excludeWordId);
         }
+        // 🎓 بررسی ارزش یادگیریِ نگه‌داشتن یک مشتق در مدالِ فعلی، وقتی همان مشتق خودش مدالِ مستقل دارد:
+        // فقط اگر مشتق «مستقیم، بدون پیشوندِ اضافی، از نظر مورفولوژیک نزدیک، و داخل جدول صرف (nounForms/adjectiveForms)»
+        // باشد، دیدنش کنار ریشه به یادگیری رابطه‌ی مستقیم فعل↔اسم / اسم↔صفت کمک می‌کند و نگه داشته می‌شود
+        // (مثلاً en bygning زیر at bygge یا venlig زیر en ven). اما واژه‌های دارای پیشوند اضافی (مثل en bivirkning
+        // زیر at virke یا et sammenbrud زیر at bryde) یا ارجاعاتِ دورِ wordFamily که مدال مستقل دارند حذف می‌شوند.
+        function __isPedagogicallyValuableDirectDerivative(rootTerm, derivedTerm, aiData) {
+            try {
+                const rBare = stripDanishArticles(rootTerm || '');
+                const dBare = stripDanishArticles(derivedTerm || '');
+                if (!rBare || !dBare || rBare === dBare) return false;
+                if (/\s/.test(dBare)) return false; // عبارات چندکلمه‌ای اگر مدال مستقل دارند اینجا تکراری‌اند
+                const inStructuredTable = (() => {
+                    if (!aiData || typeof aiData !== 'object') return false;
+                    const inNoun = (Array.isArray(aiData.nounForms) ? aiData.nounForms : []).some((n) =>
+                        n && [n.indefiniteSingular, n.word].some((v) => stripDanishArticles(v || '') === dBare)
+                    );
+                    if (inNoun) return true;
+                    return (Array.isArray(aiData.adjectiveForms) ? aiData.adjectiveForms : []).some((r) =>
+                        r && String(r.common || '').split('/').some((v) => stripDanishArticles(v || '') === dBare)
+                    );
+                })();
+                if (!inStructuredTable) return false;
+                const rc = __dkCanon(rBare);
+                const dc = __dkCanon(dBare);
+                if (!rc || !dc || rc.length < 3 || dc.length < 3) return false;
+                // اگر مشتق پیشوند اضافه‌ای دارد که در خود ریشه نیست (مثل bi+virkning vs virke، sammen+brud vs bryde)،
+                // یک واژه‌ی متمایز با مدال مستقل است و نباید دوباره در مدال پایه تکرار شود.
+                const dPref = __dkStripPrefix(dc);
+                const rPref = __dkStripPrefix(rc);
+                if (dPref && (!rPref || dc.slice(0, dPref.len) !== rc.slice(0, rPref.len))) {
+                    return false;
+                }
+                const morph = __dkMorphScore(rBare, dBare);
+                if (morph >= 8) return true;
+                // پسوند مستقیمِ اسم‌ساز/صفت‌ساز از روی ساقه‌ی کوتاهِ ریشه (مثل bygge→bygning، ven→venlig)
+                const stem = rc.replace(/(ere|er|e)$/, '').replace(/(.)\1$/, '$1');
+                if (stem.length >= 3 && dc.startsWith(stem) && /^(ning|ing|else|hed|lig|ig|sk|bar|som|ende|et|t|s|er|e)/.test(dc.slice(stem.length))) {
+                    return true;
+                }
+                return false;
+            } catch (e) { return false; }
+        }
+
+        // 🧩 تشخیصِ «واژه‌ی مرکبِ دوریـشه‌ای» (مثلاً arbejdsplads از arbejde + plads، یا omkostningstung از omkostning + tung):
+        // اگر هر دو ریشه به‌عنوان دو جزءِ متمایز و غیرهم‌پوشان داخل واژه‌ی مشتق وجود داشته باشند، وجود این مشتق
+        // در هر دو مدال به یادگیری کمک می‌کند و باید در هر دو مدال حفظ شود.
+        function __isDualRootCompoundTerm(term, rootA, rootB) {
+            try {
+                const tc = __dkCanon(stripDanishArticles(term || ''));
+                const ra = __dkCanon(stripDanishArticles(rootA || '')).replace(/(ere|er|e)$/, '');
+                const rb = __dkCanon(stripDanishArticles(rootB || '')).replace(/(ere|er|e)$/, '');
+                if (!tc || ra.length < 4 || rb.length < 4 || ra === rb) return false;
+                // اگر یکی پیشوندِ دیگری باشد (مثل kvalificere و opkvalificere)، ترکیب دو ریشه‌ی مستقل نیست
+                if (ra.includes(rb) || rb.includes(ra)) return false;
+                const ia = tc.indexOf(ra);
+                const ib = tc.indexOf(rb);
+                if (ia === -1 || ib === -1) return false;
+                // دو جزء باید در دو جایگاهِ غیرهم‌پوشانِ واژه نشسته باشند
+                return (ia + ra.length <= ib) || (ib + rb.length <= ia);
+            } catch (e) { return false; }
+        }
+
         function __applyFreshDerivedDedupeCore(data, term, excludeWordId) {
             try {
                 if (!data || typeof data !== 'object' || !Array.isArray(localWordsCache)) return 0;
                 const own = stripDanishArticles(term || data.baseForm || data.analysisOf || '');
-                const headwordBare = new Set(localWordsCache.filter((w) => w && w.id !== excludeWordId).map((w) => stripDanishArticles(w.originalTerm || '')));
-                const dupTerms = new Set([...__collectDerivedBareTermsOf(data)].filter((t) => t !== own && headwordBare.has(t)));
+                const searchedBare = stripDanishArticles(data.searchedTerm || data.userSearchTerm || '');
+                const standaloneByBare = new Map();
+                for (const w of localWordsCache) {
+                    if (!w || w._deleted || w.id === excludeWordId || !w.aiData) continue;
+                    if (__isStubAiData(w.aiData)) continue;
+                    const b = stripDanishArticles(w.originalTerm || '');
+                    if (b && !standaloneByBare.has(b)) standaloneByBare.set(b, w);
+                }
+                const dupTerms = new Set();
+                for (const t of __collectDerivedBareTermsOf(data)) {
+                    if (!t || t === own || t === searchedBare) continue;
+                    if (!standaloneByBare.has(t)) continue;
+                    // اگر مشتق مستقیم و کمک‌کننده به یادگیری است در مدال بماند؛ در غیر این صورت حذف شود
+                    if (__isPedagogicallyValuableDirectDerivative(own, t, data)) continue;
+                    dupTerms.add(t);
+                }
                 if (!dupTerms.size) return 0;
                 return __applyDerivedTermRemoval(data, dupTerms);
             } catch (e) { return 0; }
+        }
+
+        // ⚖️ تطبیق هوشمندِ مشتق‌ها در لحظه‌ی ساخت/ذخیره‌ی مدال جدید:
+        // ۱) اگر مشتقِ مدال جدید، کلمه‌ی اصلیِ مدال دیگری باشد: اگر کمک‌کننده به یادگیری است نگه می‌دارد، وگرنه از مدال جدید حذف می‌کند.
+        // ۲) اگر مشتقِ مدال جدید در مشتق‌های مدال قدیمی هم باشد: تشخیص می‌دهد کدام مدال مناسب‌تر است (یا اگر ترکیبِ دو ریشه / مبهم باشد
+        //    در هر دو می‌ماند)؛ اگر قدیمی بهتر بود از جدید حذف می‌کند و اگر جدید بهتر بود لیستِ حذف از مدال قدیمی را برمی‌گرداند.
+        function reconcileNewModalDerivedBeforeSave(data, termToSave) {
+            const result = { removedFromNew: [], dropFromOldList: [], keptBoth: [] };
+            try {
+                if (!data || typeof data !== 'object' || !Array.isArray(localWordsCache)) return result;
+                const own = stripDanishArticles(termToSave || data.baseForm || data.analysisOf || '');
+                const searchedBare = stripDanishArticles(data.searchedTerm || data.userSearchTerm || '');
+                const existingWords = localWordsCache.filter((w) => w && w.id && w.aiData && !w._deleted);
+
+                // گام ۱: مقایسه با کلمات اصلیِ (headword) مدال‌های مستقلِ موجود
+                const dropFromNew = new Set();
+                const standaloneByBare = new Map();
+                for (const w of existingWords) {
+                    if (__isStubAiData(w.aiData)) continue;
+                    const b = stripDanishArticles(w.originalTerm || '');
+                    if (b && !standaloneByBare.has(b)) standaloneByBare.set(b, w);
+                }
+                for (const t of __collectDerivedBareTermsOf(data)) {
+                    if (!t || t === own || t === searchedBare) continue;
+                    if (!standaloneByBare.has(t)) continue;
+                    if (__isPedagogicallyValuableDirectDerivative(own, t, data)) {
+                        result.keptBoth.push({ term: t, reason: 'direct-derivative-of-root' });
+                        continue;
+                    }
+                    dropFromNew.add(t);
+                }
+                if (dropFromNew.size) {
+                    __applyDerivedTermRemoval(data, dropFromNew);
+                }
+
+                // گام ۲: مقایسه با مشتق‌های مدال‌های قدیمی (با همان الگوریتم امتیازدهیِ مورفولوژیکِ __buildSharedDerivedPlan)
+                const virtualNewId = '__NEW_MODAL_CANDIDATE__';
+                const virtualNewWord = {
+                    id: virtualNewId,
+                    originalTerm: String(termToSave || data.baseForm || data.analysisOf || '').trim(),
+                    aiData: data
+                };
+                const { plan } = __buildSharedDerivedPlan([virtualNewWord, ...existingWords]);
+                const sharedDropFromNew = new Set();
+                for (const p of plan) {
+                    const involvesNew = p.keep.w.id === virtualNewId || p.drop.some((d) => d.w.id === virtualNewId);
+                    if (!involvesNew) continue;
+                    if (p.term === own || p.term === searchedBare) continue;
+
+                    if (p.keep.w.id === virtualNewId) {
+                        // مدال جدید برنده‌ی روشن است → از مدال(های) قدیمی حذف شود، مگر اینکه واژه‌ی مرکبِ دوریـشه‌ای باشد
+                        const losersToDrop = [];
+                        for (const d of p.drop) {
+                            if (__isDualRootCompoundTerm(p.term, p.keep.root, d.root)) {
+                                result.keptBoth.push({ term: p.term, reason: 'dual-root-compound', withRoot: d.root });
+                                continue;
+                            }
+                            losersToDrop.push(d.w);
+                        }
+                        if (losersToDrop.length) {
+                            result.dropFromOldList.push({ term: p.term, oldWords: losersToDrop });
+                        }
+                    } else {
+                        // مدال قدیمی برنده‌ی روشن است → از مدال جدید حذف شود، مگر اینکه واژه‌ی مرکبِ دوریـشه‌ای باشد
+                        if (__isDualRootCompoundTerm(p.term, p.keep.root, own)) {
+                            result.keptBoth.push({ term: p.term, reason: 'dual-root-compound', withRoot: p.keep.root });
+                            continue;
+                        }
+                        sharedDropFromNew.add(p.term);
+                    }
+                }
+                if (sharedDropFromNew.size) {
+                    __applyDerivedTermRemoval(data, sharedDropFromNew);
+                    sharedDropFromNew.forEach((t) => dropFromNew.add(t));
+                }
+                result.removedFromNew = [...dropFromNew];
+                if (result.removedFromNew.length || result.dropFromOldList.length || result.keptBoth.length) {
+                    console.log('[new-modal-derived-sync] plan for', termToSave, {
+                        removedFromNew: result.removedFromNew,
+                        dropFromOldCount: result.dropFromOldList.length,
+                        keptBothCount: result.keptBoth.length
+                    });
+                }
+            } catch (e) {
+                console.warn('[new-modal-derived-sync] pre-save check failed:', e);
+            }
+            return result;
+        }
+
+        // پس از ذخیره‌ی موفقِ مدال جدید: مشتق‌هایی که مدال جدید مالکِ بهتر آن‌ها بوده از مدال(های) قدیمی حذف می‌شوند،
+        // فلش‌کارت/SRS کاربر در صورت وجود به مدال جدید منتقل می‌شود، tombstone ثبت می‌شود و بانک جامع هم با قفل محافظتی آپدیت می‌شود.
+        async function applyOldModalDerivedCleanupAfterNewSave(savedNewWord, dropFromOldList) {
+            try {
+                if (!currentUser || !savedNewWord || !savedNewWord.id || !Array.isArray(dropFromOldList) || !dropFromOldList.length) return;
+                const perOld = new Map(); // oldId -> { w, terms: Set }
+                for (const entry of dropFromOldList) {
+                    if (!entry || !entry.term || !Array.isArray(entry.oldWords)) continue;
+                    for (const ow of entry.oldWords) {
+                        if (!ow || !ow.id || ow.id === savedNewWord.id || !ow.aiData) continue;
+                        if (!perOld.has(ow.id)) perOld.set(ow.id, { w: ow, terms: new Set() });
+                        perOld.get(ow.id).terms.add(entry.term);
+                    }
+                }
+                if (!perOld.size) return;
+
+                const __bareT = (x) => stripDanishArticles(String(x || ''));
+                let newWordDirty = false;
+                const cleanedOldIds = [];
+
+                for (const { w, terms } of perOld.values()) {
+                    try {
+                        const ownOld = stripDanishArticles(w.originalTerm || '');
+                        const safeTerms = new Set([...terms].filter((t) => t && t !== ownOld));
+                        if (!safeTerms.size) continue;
+
+                        const copy = JSON.parse(JSON.stringify(w.aiData));
+                        const removedCount = __applyDerivedTermRemoval(copy, safeTerms);
+
+                        const tombNow = Array.isArray(w.removedDerivedTerms) ? [...w.removedDerivedTerms] : [];
+                        safeTerms.forEach((t) => { if (!tombNow.includes(t)) tombNow.push(t); });
+
+                        // انتقال فلش‌کارت دستی و SRS از مدال قدیمی به مدال جدید تا سابقه‌ی مرور کاربر هرگز گم نشود
+                        let nextManualOld = null, nextSrsOld = null;
+                        try {
+                            const curList = Array.isArray(w.manualDerivedPhrases) ? w.manualDerivedPhrases : [];
+                            for (const t of safeTerms) {
+                                const base = nextManualOld || curList;
+                                const ix = base.findIndex((m) => m && __bareT(m.term) === t);
+                                if (ix === -1) continue;
+                                const item = base[ix];
+                                nextManualOld = base.filter((_, i) => i !== ix);
+                                const nList = Array.isArray(savedNewWord.manualDerivedPhrases) ? savedNewWord.manualDerivedPhrases : [];
+                                if (!nList.some((m) => m && __bareT(m.term) === t)) {
+                                    savedNewWord.manualDerivedPhrases = [...nList, { ...item }];
+                                    newWordDirty = true;
+                                }
+                                const pk = item.phraseKey;
+                                const oMap = (w.phraseSrs && typeof w.phraseSrs === 'object' && !Array.isArray(w.phraseSrs)) ? w.phraseSrs : null;
+                                if (pk && oMap && oMap[pk]) {
+                                    const nMap = (savedNewWord.phraseSrs && typeof savedNewWord.phraseSrs === 'object' && !Array.isArray(savedNewWord.phraseSrs)) ? { ...savedNewWord.phraseSrs } : {};
+                                    if (!nMap[pk]) {
+                                        nMap[pk] = oMap[pk];
+                                        savedNewWord.phraseSrs = nMap;
+                                        newWordDirty = true;
+                                    }
+                                    nextSrsOld = { ...(nextSrsOld || oMap) };
+                                    delete nextSrsOld[pk];
+                                }
+                            }
+                        } catch (e) { nextManualOld = null; nextSrsOld = null; }
+
+                        if (!removedCount && !nextManualOld) continue;
+
+                        await updateDoc(doc(db, 'users', currentUser.uid, getWordsCollectionName(), w.id), {
+                            aiData: copy,
+                            removedDerivedTerms: tombNow,
+                            ...(nextManualOld ? { manualDerivedPhrases: nextManualOld } : {}),
+                            ...(nextSrsOld ? { phraseSrs: nextSrsOld } : {}),
+                            updatedAt: serverTimestamp()
+                        });
+                        w.aiData = copy;
+                        w.removedDerivedTerms = tombNow;
+                        w.updatedAt = new Date();
+                        if (nextManualOld) w.manualDerivedPhrases = nextManualOld;
+                        if (nextSrsOld) w.phraseSrs = nextSrsOld;
+                        try { __derivedFlashcardEntriesMemo.delete(w); buildWordDerivedIndexes(w); } catch (e) {}
+                        cleanedOldIds.push(w.id);
+                    } catch (oldErr) {
+                        console.warn('[new-modal-derived-sync] failed cleaning old modal:', w?.originalTerm, oldErr);
+                    }
+                }
+
+                if (newWordDirty) {
+                    try {
+                        await updateDoc(doc(db, 'users', currentUser.uid, getWordsCollectionName(), savedNewWord.id), {
+                            manualDerivedPhrases: savedNewWord.manualDerivedPhrases || [],
+                            ...(savedNewWord.phraseSrs ? { phraseSrs: savedNewWord.phraseSrs } : {}),
+                            updatedAt: serverTimestamp()
+                        });
+                        try { __derivedFlashcardEntriesMemo.delete(savedNewWord); buildWordDerivedIndexes(savedNewWord); } catch (e) {}
+                    } catch (e) {}
+                }
+
+                if (cleanedOldIds.length) {
+                    try { scheduleSaveLocalCache(); } catch (e) {}
+                    try { await pushCleanedWordsToGlobalDb(cleanedOldIds); } catch (e) {}
+                    console.log(`[new-modal-derived-sync] cleaned ${cleanedOldIds.length} old modal(s) & synced to global DB`);
+                }
+            } catch (e) {
+                console.warn('[new-modal-derived-sync] post-save old-modal cleanup failed:', e);
+            }
         }
         // 🪦 «سنگ‌قبر»: مشتق‌هایی که پاکسازی عمداً از این مدال برداشته (مثلاً چون در مدالِ مناسب‌ترِ دیگری‌اند) در
         // word.removedDerivedTerms ثبت می‌شوند. هر مسیری که بعداً داده را از بانکِ جامع یا AI «ادغام/تکمیل» می‌کند
@@ -38527,7 +38794,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 userSearchTerm: String(safeSearchTerm || termToSave || '').trim(),
                 originalTerm: String(data?.originalTerm || termToSave || '').trim()
             }, termToSave);
-            try { applyFreshDerivedDedupeAgainstOwnStandaloneWords(data, termToSave, null); } catch (e) {}
+            const __newModalDerivedPlan = reconcileNewModalDerivedBeforeSave(data, termToSave);
 
             try {
                 data = JSON.parse(JSON.stringify(data));
@@ -38824,6 +39091,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         const tempNewWord = { aiData: data, promptVersion: PROMPT_VERSION };
                         newWordData.needsUpdateTag = isWordIncomplete(tempNewWord);
                         if (data.usedModel) newWordData.usedModel = data.usedModel;
+                        if (__newModalDerivedPlan?.removedFromNew?.length) {
+                            newWordData.removedDerivedTerms = [...__newModalDerivedPlan.removedFromNew];
+                        }
 
                         // Deep clone to strip any undefined values that would cause Firestore addDoc to reject
                         let cleanNewWordData = { ...newWordData };
@@ -38842,7 +39112,8 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             const globalWordRef = doc(db, globalCollectionName, safeDocId);
                             __globalSetDoc(globalWordRef, buildGlobalWordPayload(normalizedTermToSave, data, {
                                 createdAt: serverTimestamp(),
-                                createdBy: currentUser ? currentUser.uid : 'unknown'
+                                createdBy: currentUser ? currentUser.uid : 'unknown',
+                                ...(__newModalDerivedPlan?.removedFromNew?.length ? { removedDerivedTerms: [...__newModalDerivedPlan.removedFromNew] } : {})
                             }), { merge: true }).catch(e => console.error('Failed to save global word on add:', e));
                         } catch(e) {
                             console.error('Failed to initiate global word save on add:', e);
@@ -38853,7 +39124,8 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         const localWord = {
                             id: docRef.id,
                             ...newWordData,
-                            createdAt: localCreatedAt // برای cache از Date محلی استفاده کنید
+                            createdAt: localCreatedAt, // برای cache از Date محلی استفاده کنید
+                            updatedAt: localCreatedAt
                         };
                         const existingIdx = localWordsCache.findIndex(w => w && w.id === docRef.id);
                         if (existingIdx !== -1) {
@@ -38861,6 +39133,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             localWordsCache[existingIdx] = { ...localWord, createdAt: prev?.createdAt || localWord.createdAt };
                         } else {
                             localWordsCache.unshift(localWord);
+                        }
+                        // اگر مدال جدید مالکِ بهتر برای برخی مشتق‌های مشترک با مدال‌های قدیمی است، در پس‌زمینه از مدال‌های قدیمی پاک و در جامع سینک شوند
+                        if (__newModalDerivedPlan?.dropFromOldList?.length) {
+                            applyOldModalDerivedCleanupAfterNewSave(localWord, __newModalDerivedPlan.dropFromOldList).catch(() => {});
                         }
                         try {
                             if (localWord.id) wordIdIndex.set(localWord.id, localWord);
