@@ -43,80 +43,154 @@ const ERROR_MESSAGES = {
     [ERROR_TYPES.MODEL_ERROR]: 'مدل‌های درخواست شده در دسترس نیستند.'
 };
 
-// Model definitions (strongest to weakest and weakest to strongest)
-// Updated November 2026:
-// - gemini-4-hydrogen: Current-generation general-purpose model (Free & Paid tiers)
-// - gemini-3.8-flash: Workhorse Gemini 3 Flash model (Free & Paid tiers)
-// - gemini-3.6-flash: Stable mid-gen Flash model (Free & Paid tiers)
-// - gemini-3.5-flash-lite: Ultra-fast / lowest-cost Flash-Lite model
-// Note: gemini-3.7-flash auto-routes to 3.8-flash and gemini-3.5-flash auto-routes
-// to 3.6-flash, so keeping them in the fallback chain would just retry the same
-// backend twice. gemini-2.5-* are retiring Dec 1, 2026. gemini-4-argon/neon/carbon
-// require a Paid tier (not included in default Free+Paid fallback pool).
-const MODELS_STRONG_TO_WEAK = [
-    'gemini-4-hydrogen',        // Newest general-purpose Gemini 4 (Free + Paid)
-    'gemini-3.8-flash',         // Workhorse Gemini 3 Flash (Free + Paid)
-    'gemini-3.6-flash',         // Stable Gemini 3 Flash (Free + Paid)
-    'gemini-3.5-flash-lite',    // Fastest / cheapest lightweight Flash-Lite
-];
-const MODELS_WEAK_TO_STRONG = [
-    'gemini-3.5-flash-lite',    // Fastest / cheapest lightweight Flash-Lite
-    'gemini-3.6-flash',         // Stable Gemini 3 Flash
-    'gemini-3.8-flash',         // Workhorse Gemini 3 Flash
-    'gemini-4-hydrogen',        // Newest general-purpose Gemini 4
-];
-
-const SUPPORTED_MODELS = new Set([
-    ...MODELS_STRONG_TO_WEAK,
-    ...MODELS_WEAK_TO_STRONG
+// ═══════════════════════════════════════════════════════════════════
+// AI MODEL REGISTRY (SINGLE SOURCE OF TRUTH)
+// ═══════════════════════════════════════════════════════════════════
+// How to add, reorder, or retire Gemini models in the future:
+//   1. Edit ONLY `AI_MODEL_REGISTRY` below (ordered strongest → weakest).
+//      - `roles`: ['strong', 'quick'] = eligible for main modal generation AND quick helpers.
+//                 ['quick']           = fast/lite model used ONLY for quick tasks (spell/homograph
+//                                       preflight, small fixers); NEVER used for main modal generation
+//                                       in Auto mode (preserving full modal quality).
+//      - `thinking`: per-intent `thinkingLevel` ('minimal' | 'low' | 'medium' | 'high') and
+//                    whether the model accepts 'minimal' without returning HTTP 400.
+//      - `stripSamplingParams`: true for Gemini 3.x / 4.x+ models (Google API rejects temperature/topP/topK).
+//   2. If retiring an old model ID, add `'old-id': 'new-canonical-id'` to `DEPRECATED_MODEL_ALIASES`
+//      so existing users' saved `localStorage.preferred_model` migrates automatically.
+//   3. Everything else (fallback chains, display names, thinkingConfig, validation) derives automatically.
+const AI_MODEL_REGISTRY = Object.freeze([
+    Object.freeze({
+        id: 'gemini-4-hydrogen',
+        label: 'Gemini 4 Hydrogen',
+        tier: 'strong',
+        roles: Object.freeze(['strong', 'quick']),
+        thinking: Object.freeze({ strong: 'medium', quick: 'low', supportsMinimal: false }),
+        stripSamplingParams: true,
+        enabledByDefault: true
+    }),
+    Object.freeze({
+        id: 'gemini-3.8-flash',
+        label: 'Gemini 3.8 Flash',
+        tier: 'balanced',
+        roles: Object.freeze(['strong', 'quick']),
+        thinking: Object.freeze({ strong: 'medium', quick: 'low', supportsMinimal: false }),
+        stripSamplingParams: true,
+        enabledByDefault: true
+    }),
+    Object.freeze({
+        id: 'gemini-3.6-flash',
+        label: 'Gemini 3.6 Flash',
+        tier: 'balanced',
+        roles: Object.freeze(['strong', 'quick']),
+        thinking: Object.freeze({ strong: 'medium', quick: 'minimal', supportsMinimal: true }),
+        stripSamplingParams: true,
+        enabledByDefault: true
+    }),
+    Object.freeze({
+        id: 'gemini-3.5-flash-lite',
+        label: 'Gemini 3.5 Flash Lite',
+        tier: 'lite',
+        roles: Object.freeze(['quick']), // Fast/lite: quick tasks only — never degrades main modal quality
+        thinking: Object.freeze({ strong: 'low', quick: 'minimal', supportsMinimal: true }),
+        stripSamplingParams: true,
+        enabledByDefault: true
+    })
 ]);
 
-const MODEL_DISPLAY_NAMES = {
-    'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+// Retired / preview / auto-routed model IDs → active canonical target in AI_MODEL_REGISTRY.
+const DEPRECATED_MODEL_ALIASES = Object.freeze({
+    'gemini-3.7-flash': 'gemini-3.8-flash',
+    'gemini-3.5-flash': 'gemini-3.6-flash',
+    'gemini-3-flash-preview': 'gemini-3.6-flash',
+    'gemini-3-pro-preview': 'gemini-4-hydrogen',
+    'gemini-3.1-pro-preview': 'gemini-4-hydrogen',
+    'gemini-2.5-flash': 'gemini-3.5-flash-lite',
+    'gemini-2.5-pro': 'gemini-3.8-flash',
+    'gemini-2.0-flash': 'gemini-3.6-flash',
+    'gemini-2.0-flash-thinking-exp': 'gemini-3.6-flash',
+    'gemini-2.0-pro-exp': 'gemini-4-hydrogen',
+    'gemini-1.5-pro': 'gemini-4-hydrogen',
+    'gemini-1.5-flash': 'gemini-3.6-flash'
+});
+
+// Historical/paid-tier display labels (for rendering old stored `usedModel` badges cleanly)
+const LEGACY_MODEL_DISPLAY_NAMES = Object.freeze({
     'gemini-4-argon': 'Gemini 4 Argon',
     'gemini-4-neon': 'Gemini 4 Neon',
     'gemini-4-carbon': 'Gemini 4 Carbon',
-    'gemini-3.8-flash': 'Gemini 3.8 Flash',
     'gemini-3.7-flash': 'Gemini 3.7 Flash',
-    'gemini-3.6-flash': 'Gemini 3.6 Flash',
     'gemini-3.5-flash': 'Gemini 3.5 Flash',
-    'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
     'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
     'gemini-2.5-flash': 'Gemini 2.5 Flash',
     'gemini-2.5-pro': 'Gemini 2.5 Pro',
     'gemini-2.0-flash': 'Gemini 2.0 Flash',
     'gemini-1.5-flash': 'Gemini 1.5 Flash'
-};
+});
+
+// Derived lookups (auto-computed from AI_MODEL_REGISTRY — do not edit manually)
+const AI_MODEL_BY_ID = new Map(AI_MODEL_REGISTRY.map(m => [m.id, m]));
+
+// Strong intent: strongest → weakest among models that support the 'strong' role
+const MODELS_STRONG_TO_WEAK = AI_MODEL_REGISTRY
+    .filter(m => m.roles.includes('strong'))
+    .map(m => m.id);
+
+// Quick intent: fastest/weakest → strongest among models that support the 'quick' role
+const MODELS_WEAK_TO_STRONG = AI_MODEL_REGISTRY
+    .filter(m => m.roles.includes('quick'))
+    .slice()
+    .reverse()
+    .map(m => m.id);
+
+const SUPPORTED_MODELS = new Set(AI_MODEL_REGISTRY.map(m => m.id));
+
+const MODEL_DISPLAY_NAMES = Object.freeze({
+    ...LEGACY_MODEL_DISPLAY_NAMES,
+    ...Object.fromEntries(AI_MODEL_REGISTRY.map(m => [m.id, m.label]))
+});
+
+const DEFAULT_DISABLED_MODELS = AI_MODEL_REGISTRY
+    .filter(m => m.enabledByDefault === false)
+    .map(m => m.id);
+
+function getModelConfig(modelId) {
+    if (!modelId) return null;
+    return AI_MODEL_BY_ID.get(modelId) || null;
+}
 
 function getModelDisplayName(modelId) {
     if (!modelId) return 'AI';
     return MODEL_DISPLAY_NAMES[modelId] || modelId;
 }
 
-// No Pro/paid-only models in default list, so nothing is disabled by default.
-const DEFAULT_DISABLED_MODELS = [];
-
 function normalizeModelId(modelId) {
     if (!modelId) return null;
-    // Already supported → pass through
-    if (SUPPORTED_MODELS.has(modelId)) return modelId;
-    // Deprecated / auto-routed Gemini 3 models → active canonical targets
-    if (modelId === 'gemini-3.7-flash') return 'gemini-3.8-flash';
-    if (modelId === 'gemini-3.5-flash') return 'gemini-3.6-flash';
-    // Deprecated / shutdown models → nearest active equivalent
-    if (modelId === 'gemini-2.0-flash') return 'gemini-3.6-flash';
-    if (modelId === 'gemini-2.0-flash-thinking-exp') return 'gemini-3.6-flash';
-    if (modelId === 'gemini-2.0-pro-exp') return 'gemini-4-hydrogen';
-    if (modelId === 'gemini-1.5-pro') return 'gemini-4-hydrogen';
-    if (modelId === 'gemini-2.5-flash') return 'gemini-3.5-flash-lite';
-    if (modelId === 'gemini-2.5-pro') return 'gemini-3.8-flash';
-    if (modelId === 'gemini-3.1-pro-preview') return 'gemini-4-hydrogen';
-    if (modelId === 'gemini-1.5-flash') return 'gemini-3.6-flash';
-    // Alternate preview names
-    if (modelId === 'gemini-3-flash-preview') return 'gemini-3.6-flash';
-    if (modelId === 'gemini-3-pro-preview') return 'gemini-4-hydrogen';
-    // 'hybrid' = Auto mode (not a real model)
     if (modelId === 'hybrid') return 'hybrid';
+    if (SUPPORTED_MODELS.has(modelId)) return modelId;
+    if (Object.prototype.hasOwnProperty.call(DEPRECATED_MODEL_ALIASES, modelId)) {
+        return DEPRECATED_MODEL_ALIASES[modelId];
+    }
+    return null;
+}
+
+function resolveModelThinkingConfig(modelId, intent, customThinkingLevel = null) {
+    const cfg = getModelConfig(modelId);
+    const isQuick = intent === 'quick';
+    const supportsMinimal = cfg ? !!cfg.thinking?.supportsMinimal : false;
+
+    if (customThinkingLevel) {
+        const reqLevel = String(customThinkingLevel).toLowerCase();
+        const safeLevel = (reqLevel === 'minimal' && !supportsMinimal) ? 'low' : reqLevel;
+        return { thinkingLevel: safeLevel };
+    }
+    if (cfg?.thinking) {
+        const level = isQuick ? cfg.thinking.quick : cfg.thinking.strong;
+        if (level) return { thinkingLevel: level };
+    }
+    // Safe fallback for any future/unregistered Gemini 3+/4+/5+ model forced by ID
+    if (/^gemini-[3-9]/i.test(String(modelId || ''))) {
+        return { thinkingLevel: isQuick ? 'low' : 'medium' };
+    }
     return null;
 }
 
@@ -1321,30 +1395,14 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                 let finalGenerationConfig = { ...generationConfig };
                 // Top-level systemInstruction is sent outside generationConfig per Gemini REST API spec
                 delete finalGenerationConfig.systemInstruction;
-                // طبق مستندات Google برای مدل‌های Gemini 3.x و 4.x باید temperature/topP/topK حذف شوند
-                // و از thinkingConfig.thinkingLevel برای کنترل عمق و زمان تفکر استفاده شود.
-                if (/^gemini-[34]/i.test(model)) {
+                // Registry-driven sampling & thinking configuration (zero hardcoded per-model regexes)
+                const modelCfg = getModelConfig(model);
+                const shouldStripSampling = modelCfg ? !!modelCfg.stripSamplingParams : /^gemini-[3-9]/i.test(model);
+                if (shouldStripSampling) {
                     for (const k of ['temperature', 'topP', 'topK', 'top_p', 'top_k']) delete finalGenerationConfig[k];
                     if (!finalGenerationConfig.thinkingConfig) {
-                        if (isQuick) {
-                            // gemini-3.5-flash-lite and gemini-3.6-flash support minimal;
-                            // gemini-3.8-flash and gemini-4-* require low or higher (minimal causes 400).
-                            const quickLevel = /^(gemini-3\.5-flash-lite|gemini-3\.6-flash)$/i.test(model) ? 'minimal' : 'low';
-                            finalGenerationConfig.thinkingConfig = { thinkingLevel: quickLevel };
-                        } else if (customRetryConfig?.thinkingLevel) {
-                            const reqLevel = String(customRetryConfig.thinkingLevel).toLowerCase();
-                            const safeLevel = (reqLevel === 'minimal' && !/^(gemini-3\.5-flash-lite|gemini-3\.6-flash)$/i.test(model))
-                                ? 'low'
-                                : reqLevel;
-                            finalGenerationConfig.thinkingConfig = { thinkingLevel: safeLevel };
-                        } else if (/^gemini-3\.5-flash-lite$/i.test(model)) {
-                            // Lightweight fallback model: keep thinking low so it stays fast and avoids timeouts
-                            finalGenerationConfig.thinkingConfig = { thinkingLevel: 'low' };
-                        } else if (/^gemini-(4|3\.8|3\.6)/i.test(model)) {
-                            // gemini-4-* and gemini-3.8/3.6-flash default to high thinking; medium preserves
-                            // full rule-following quality while preventing 55s timeouts on large JSON prompts.
-                            finalGenerationConfig.thinkingConfig = { thinkingLevel: 'medium' };
-                        }
+                        const resolvedThinking = resolveModelThinkingConfig(model, intent, customRetryConfig?.thinkingLevel);
+                        if (resolvedThinking) finalGenerationConfig.thinkingConfig = resolvedThinking;
                     }
                 }
                 let effectiveHistory = history;
@@ -1852,6 +1910,10 @@ function clearAiCooldowns() {
 }
 
 window.APIUtils = {
+    AI_MODEL_REGISTRY,
+    DEPRECATED_MODEL_ALIASES,
+    getModelConfig,
+    resolveModelThinkingConfig,
     clearAiCooldowns,
     fetchWithRetry,
     callGeminiAPIWithRetry,
