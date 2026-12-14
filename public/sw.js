@@ -1,5 +1,5 @@
 
-const CACHE_NAME = 'facit-cache-v15.0.7';
+const CACHE_NAME = 'facit-cache-v15.0.8';
 const PERSISTENT_CACHE_PREFIXES = ['facit-pronunciation-audio-'];
 const DEBUG = false;
 const URLS_TO_CACHE = [
