@@ -108,9 +108,11 @@ const FALLBACK_VOICES = {
   "en-GB-SoniaNeural": ["en-GB-RyanNeural"],
 };
 
+let drmClockSkewSec = 0;
+
 function synthesizeOnce(text, voice, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
-    const secMsGec = generateSecMsGecV2();
+    const secMsGec = generateSecMsGecV2((Date.now() / 1000) + drmClockSkewSec);
     const connectionId = connectId();
     const url = `${WSS_URL}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}&ConnectionId=${connectionId}`;
 
@@ -136,36 +138,47 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
     };
 
     const timer = setTimeout(() => {
-      cleanup();
+      cleanup(true);
       reject(fail("TTS_TIMEOUT", true));
     }, timeoutMs);
 
-    function cleanup() {
+    function cleanup(forceTerminate = false) {
       if (isDone) return;
       isDone = true;
       clearTimeout(timer);
       if (ws) {
-        try { ws.close(); } catch (e) {}
+        try {
+          if (forceTerminate && typeof ws.terminate === "function") ws.terminate();
+          else if (ws.readyState === WebSocket.OPEN) ws.close();
+          else if (typeof ws.terminate === "function") ws.terminate();
+        } catch (e) {}
       }
     }
 
     try {
       ws = new WebSocket(url, { headers });
     } catch (e) {
-      cleanup();
+      cleanup(true);
       e.retryable = true;
       reject(e);
       return;
     }
 
     ws.on("open", () => {
-      const timestamp = dateToString();
-      const configMessage = `X-Timestamp:${timestamp}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"${EDGE_TTS_OUTPUT_FORMAT}"}}}}\r\n`;
-      ws.send(configMessage);
+      if (isDone || !ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        const timestamp = dateToString();
+        const configMessage = `X-Timestamp:${timestamp}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"${EDGE_TTS_OUTPUT_FORMAT}"}}}}\r\n`;
+        ws.send(configMessage);
 
-      const ssml = mkssml(text, voice);
-      const ssmlMessage = `X-RequestId:${connectionId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${timestamp}Z\r\nPath:ssml\r\n\r\n${ssml}`;
-      ws.send(ssmlMessage);
+        const ssml = mkssml(text, voice);
+        const ssmlMessage = `X-RequestId:${connectionId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${timestamp}Z\r\nPath:ssml\r\n\r\n${ssml}`;
+        ws.send(ssmlMessage);
+      } catch (err) {
+        cleanup(true);
+        err.retryable = true;
+        reject(err);
+      }
     });
 
     ws.on("message", (message, isBinary) => {
@@ -193,13 +206,23 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
     });
 
     ws.on("unexpected-response", (req, res) => {
-      cleanup();
+      try {
+        const serverDate = res?.headers?.date;
+        if (serverDate) {
+          const parsedMs = Date.parse(serverDate);
+          if (Number.isFinite(parsedMs)) {
+            drmClockSkewSec = (parsedMs - Date.now()) / 1000;
+          }
+        }
+        if (res && typeof res.resume === "function") res.resume();
+      } catch (e) {}
+      cleanup(true);
       const code = res.statusCode;
       reject(fail(`TTS_UNEXPECTED_RESPONSE_${code}`, code === 403 || code === 429 || code >= 500));
     });
 
     ws.on("error", (err) => {
-      cleanup();
+      cleanup(true);
       err.retryable = true;
       reject(err);
     });
@@ -224,29 +247,56 @@ function synthesizeOnce(text, voice, timeoutMs = 12000) {
 // حداکثر TTS_CONCURRENCY درخواست هم‌زمان (پیش‌فرض ۲) با فاصله‌ی حداقلیِ TTS_MIN_GAP_MS (پیش‌فرض ۲۵۰ میلی‌ثانیه)؛ بقیه در صف می‌مانند.
 const TTS_CONCURRENCY = Math.max(1, Number(process.env.TTS_CONCURRENCY || 2));
 const TTS_MIN_GAP_MS = Number(process.env.TTS_MIN_GAP_MS || 250);
+const TTS_MAX_QUEUE = Math.max(8, Number(process.env.TTS_MAX_QUEUE || 64));
+const MAX_JSON_BODY_BYTES = 16 * 1024;
 let ttsActive = 0;
 let ttsLastStartAt = 0;
 const ttsWaiters = [];
-function acquireTtsSlot() {
-  return new Promise((resolve) => {
-    const tryStart = () => {
-      if (ttsActive >= TTS_CONCURRENCY) { ttsWaiters.push(tryStart); return; }
-      const wait = Math.max(0, ttsLastStartAt + TTS_MIN_GAP_MS - Date.now());
-      ttsActive++;
-      ttsLastStartAt = Date.now() + wait;
-      setTimeout(resolve, wait);
+function acquireTtsSlot(req = null) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const waiter = {
+      start() {
+        if (settled) return;
+        settled = true;
+        if (req && onAbort) req.off("close", onAbort);
+        const wait = Math.max(0, ttsLastStartAt + TTS_MIN_GAP_MS - Date.now());
+        ttsActive++;
+        ttsLastStartAt = Date.now() + wait;
+        setTimeout(resolve, wait);
+      },
     };
-    tryStart();
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      const idx = ttsWaiters.indexOf(waiter);
+      if (idx !== -1) ttsWaiters.splice(idx, 1);
+      const err = new Error("CLIENT_DISCONNECTED");
+      err.statusCode = 499;
+      reject(err);
+    };
+    if (ttsActive < TTS_CONCURRENCY) {
+      waiter.start();
+      return;
+    }
+    if (ttsWaiters.length >= TTS_MAX_QUEUE) {
+      const err = new Error("TTS_QUEUE_FULL");
+      err.statusCode = 503;
+      reject(err);
+      return;
+    }
+    if (req) req.once("close", onAbort);
+    ttsWaiters.push(waiter);
   });
 }
 function releaseTtsSlot() {
   ttsActive = Math.max(0, ttsActive - 1);
   const next = ttsWaiters.shift();
-  if (next) next();
+  if (next) next.start();
 }
 
-async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS) {
-  await acquireTtsSlot();
+async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS, req = null) {
+  await acquireTtsSlot(req);
   try {
     return await synthesizeWithRetryInner(speakText, voiceName, attempts);
   } finally {
@@ -325,7 +375,14 @@ function cleanSpeakText(text, languageCode) {
 
 async function readJsonBody(req) {
   const chunks = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_JSON_BODY_BYTES) {
+      const err = new Error("BODY_TOO_LARGE");
+      err.statusCode = 413;
+      throw err;
+    }
     chunks.push(chunk);
   }
   const rawBody = Buffer.concat(chunks).toString("utf8");
@@ -343,6 +400,10 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
     try {
       body = await readJsonBody(req);
     } catch (error) {
+      if (error && error.statusCode === 413) {
+        sendJson(res, 413, { error: true, message: "Request body too large" });
+        return;
+      }
       sendJson(res, 400, { error: true, message: "Invalid JSON body" });
       return;
     }
@@ -368,7 +429,8 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
   }
 
   try {
-    const result = await synthesizeWithRetry(speakText, voiceConfig.name);
+    const result = await synthesizeWithRetry(speakText, voiceConfig.name, TTS_MAX_ATTEMPTS, req);
+    if (res.writableEnded || req.destroyed) return;
     applyCors(res);
     res.writeHead(200, {
       "Content-Type": "audio/mpeg",
@@ -381,58 +443,77 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
     });
     res.end(result.buffer);
   } catch (error) {
+    if (error && error.statusCode === 499) return;
+    const status = (error && error.statusCode) || 500;
     console.error(`❌ "${speakText}" بعد از ${TTS_MAX_ATTEMPTS} تلاش ساخته نشد: ${String((error && error.message) || error).slice(0, 120)}`);
-    sendJson(res, 500, {
-      error: true,
-      message: "Failed to generate pronunciation audio",
-      detail: String((error && error.message) || error).slice(0, 300),
-    });
+    if (!res.headersSent) {
+      sendJson(res, status, {
+        error: true,
+        message: status === 503 ? "TTS queue busy, please retry" : "Failed to generate pronunciation audio",
+        detail: String((error && error.message) || error).slice(0, 300),
+      });
+    }
   }
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-
-  if (req.method === "OPTIONS") {
-    applyCors(res);
-    res.writeHead(204);
-    res.end();
-    return;
-  }
-
-  if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
-    sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-12-queue2" });
-    return;
-  }
-
-  if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/selftest") {
-    const startedAt = Date.now();
-    const qVoice = String(url.searchParams.get("voice") || "").trim();
-    const voiceName = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$/.test(qVoice)
-      ? qVoice
-      : HIGH_QUALITY_TTS_VOICES["da-DK"].name;
-    const qText = String(url.searchParams.get("text") || "hej").trim().slice(0, 40) || "hej";
+  try {
+    let url;
     try {
-      const r = await synthesizeWithRetry(qText, voiceName);
-      sendJson(res, 200, { ok: true, voice: r.voice, usedFallback: r.usedFallback, bytes: r.buffer.length, ms: Date.now() - startedAt });
-    } catch (error) {
-      sendJson(res, 502, {
-        ok: false,
-        voice: voiceName,
-        ms: Date.now() - startedAt,
-        detail: String((error && error.message) || error).slice(0, 300),
-      });
+      url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    } catch {
+      sendJson(res, 400, { error: true, message: "Invalid request URL or Host header" });
+      return;
     }
-    return;
-  }
 
-  if (url.pathname === "/generatePronunciationAudio") {
-    const queryParams = Object.fromEntries(url.searchParams.entries());
-    await handleGeneratePronunciationAudio(req, res, queryParams);
-    return;
-  }
+    if (req.method === "OPTIONS") {
+      applyCors(res);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
 
-  sendJson(res, 404, { error: true, message: "Not found" });
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/health") {
+      sendJson(res, 200, { ok: true, service: "facit-edge-tts-proxy", version: "2026-12-12-queue2" });
+      return;
+    }
+
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/selftest") {
+      const startedAt = Date.now();
+      const qVoice = String(url.searchParams.get("voice") || "").trim();
+      const voiceName = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]+Neural$/.test(qVoice)
+        ? qVoice
+        : HIGH_QUALITY_TTS_VOICES["da-DK"].name;
+      const qText = String(url.searchParams.get("text") || "hej").trim().slice(0, 40) || "hej";
+      try {
+        const r = await synthesizeWithRetry(qText, voiceName, TTS_MAX_ATTEMPTS, req);
+        sendJson(res, 200, { ok: true, voice: r.voice, usedFallback: r.usedFallback, bytes: r.buffer.length, ms: Date.now() - startedAt });
+      } catch (error) {
+        if (!res.headersSent) {
+          sendJson(res, (error && error.statusCode) || 502, {
+            ok: false,
+            voice: voiceName,
+            ms: Date.now() - startedAt,
+            detail: String((error && error.message) || error).slice(0, 300),
+          });
+        }
+      }
+      return;
+    }
+
+    if (url.pathname === "/generatePronunciationAudio") {
+      const queryParams = Object.fromEntries(url.searchParams.entries());
+      await handleGeneratePronunciationAudio(req, res, queryParams);
+      return;
+    }
+
+    sendJson(res, 404, { error: true, message: "Not found" });
+  } catch (error) {
+    console.error("Unhandled request error:", error);
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: true, message: "Internal server error" });
+    }
+  }
 });
 
 server.listen(PORT, () => {

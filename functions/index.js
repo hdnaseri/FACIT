@@ -78,7 +78,10 @@ function cleanSpeakText(text, languageCode) {
 
 async function getEdgeTtsModule() {
   if (!edgeTtsModulePromise) {
-    edgeTtsModulePromise = import("edge-tts-universal");
+    edgeTtsModulePromise = import("edge-tts-universal").catch((err) => {
+      edgeTtsModulePromise = null;
+      throw err;
+    });
   }
   return edgeTtsModulePromise;
 }
@@ -146,28 +149,47 @@ exports.callGeminiAPI = functions.https.onRequest(async (req, res) => {
     return;
   }
 
+  if (req.method !== "POST") {
+    res.status(405).send("Method Not Allowed: Use POST.");
+    return;
+  }
+
   let requestBody = req.body;
+  if (!requestBody || typeof requestBody !== "object" || Array.isArray(requestBody)) {
+    res.status(400).send("Bad Request: JSON object body is required.");
+    return;
+  }
 
   // Remove model from requestBody if it exists.
   // Gemini API doesn't accept this field.
-  const userSpecifiedModel = requestBody.model;
-  if (requestBody.model) {
+  let userSpecifiedModel = null;
+  if (requestBody.model !== undefined && requestBody.model !== null && requestBody.model !== "") {
+    if (typeof requestBody.model !== "string" ||
+        !/^gemini-[a-z0-9._-]{1,64}$/i.test(requestBody.model.trim()) ||
+        requestBody.model.includes("..")) {
+      res.status(400).send("Bad Request: Invalid Gemini model identifier.");
+      return;
+    }
+    userSpecifiedModel = requestBody.model.trim();
     requestBody = {...requestBody};
     delete requestBody.model;
   }
 
-  // Try multiple models in order (fallback chain)
-  // Strongest to weakest
-  // NOTE: gemini-2.0-flash, gemini-1.5-* were deprecated/shut down by Google
-  // in June 2026. Updated July 2026 to use current generation models.
-  // Only confirmed active models are listed here.
+  // Try multiple models in order (fallback chain), strongest to weakest.
+  // Updated November 2026:
+  // - gemini-4-hydrogen: Current general-purpose Gemini 4 (Free + Paid)
+  // - gemini-3.8-flash: Flagship Gemini 3 Flash (Free + Paid)
+  // - gemini-3.6-flash: Stable Gemini 3 Flash (Free + Paid)
+  // - gemini-3.5-flash-lite: Fast lightweight fallback
+  // (gemini-2.5-* retire Dec 2026;
+  //  gemini-3.1-pro-preview is restricted/deprecated)
   const modelsToTry = userSpecifiedModel ?
     [userSpecifiedModel] : // If user specified a model, only try that
     [
-      "gemini-3.6-flash", // Newest GA flash (primary)
-      "gemini-3.5-flash", // Previous GA flash
-      "gemini-2.5-flash", // Legacy fallback (retiring Oct 2026)
-      "gemini-3.1-pro-preview", // Flagship Pro (last resort)
+      "gemini-4-hydrogen",
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-3.5-flash-lite",
     ];
 
   let lastError = null;
@@ -177,7 +199,23 @@ exports.callGeminiAPI = functions.https.onRequest(async (req, res) => {
   for (const modelName of modelsToTry) {
     try {
       console.log(`Attempting to use model: ${modelName}`);
-      const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${geminiApiKey}`;
+      const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`;
+
+      // Strip sampling params unsupported by Gemini 3.x / 4.x models
+      const effectiveBody = (/^gemini-[34]/i.test(modelName) &&
+        requestBody && requestBody.generationConfig &&
+        typeof requestBody.generationConfig === "object") ?
+        {
+          ...requestBody,
+          generationConfig: (() => {
+            const gc = {...requestBody.generationConfig};
+            for (const k of ["temperature", "topP", "topK", "top_p", "top_k"]) {
+              delete gc[k];
+            }
+            return gc;
+          })(),
+        } :
+        requestBody;
 
       // Call Gemini API with retry logic for this model
       const result = await retryWithBackoff(async () => {
@@ -186,9 +224,10 @@ exports.callGeminiAPI = functions.https.onRequest(async (req, res) => {
           headers: {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "x-goog-api-key": geminiApiKey,
           },
-          body: JSON.stringify(requestBody),
-          timeout: 30000, // 30 second timeout
+          body: JSON.stringify(effectiveBody),
+          timeout: 45000,
         });
 
         if (!geminiResponse.ok) {

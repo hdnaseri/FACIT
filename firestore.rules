@@ -1,0 +1,62 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // مدیریت اعضای مجاز مستقیماً از طریق Firebase Authentication و کالکشن invites انجام می‌شود
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // کلیدهای Gemini: فقط خواندنی برای اعضای احرازهویت‌شده (نوشتن از سمت کلاینت کاملاً مسدود)
+    match /config/api_keys {
+      allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // آمار مصرف کلیدهای API
+    match /config/api_stats {
+      allow read, write: if isSignedIn();
+    }
+
+    // سایر اسناد احتمالی در config مسدود
+    match /config/{docId} {
+      allow read, write: if false;
+    }
+
+    // داده‌های شخصی هر کاربر (واژگان، یادداشت‌ها، دسته‌بندی‌ها، نتایج آزمون‌ها، پروفایل)
+    match /users/{userId} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+    match /users/{userId}/{document=**} {
+      allow read, write: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // بانک جامع واژگان و کش مشترک تلفظ‌های صوتی
+    match /global_words_danish/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /global_words_english/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /pronunciationPacksShared/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /pronunciationIndexShared/{docId} {
+      allow read, write: if isSignedIn();
+    }
+
+    // دعوت‌نامه‌های ثبت‌نام (تعریف‌شده در کنسول فایربیس):
+    // بررسی وجود دعوت‌نامه حین ثبت‌نام + حذف خودکار پس از ثبت‌نام موفق؛ ساخت/ویرایش از کلاینت مسدود
+    match /invites/{docId} {
+      allow read: if true;
+      allow delete: if isSignedIn();
+      allow create, update: if false;
+    }
+
+    // مسدودسازی پیش‌فرض برای هر مسیر ناشناخته دیگر
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

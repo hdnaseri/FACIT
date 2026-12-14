@@ -21,10 +21,10 @@ window.AITrace = window.AITrace || {
 // ═══════════════════════════════════════════════════════════════════
 
 const RETRY_CONFIG = {
-    maxRetries: 3,          // 503/5xx (overload) are usually short-lived: one more retry
-    initialDelay: 2000,
-    maxDelay: 10000,
-    timeout: 150000   // پرامپت اصلی تحلیل ~۴۵ هزار توکن است؛ ۶۰ ثانیه زیر بار Google کم بود
+    maxRetries: 2,          // 1 initial + 1 retry on 5xx to avoid wasting time on overloaded models
+    initialDelay: 1200,
+    maxDelay: 4000,
+    timeout: 45000          // 45 seconds default (adaptive per intent)
 };
 
 const ERROR_TYPES = {
@@ -44,29 +44,26 @@ const ERROR_MESSAGES = {
 };
 
 // Model definitions (strongest to weakest and weakest to strongest)
-// Updated August 2026: gemini-3.7-flash GA (Aug 13 2026), Google's newest
-// workhorse Flash model for coding/agentic tasks. gemini-2.0-flash/1.5-*
-// shut down June 2026. gemini-3.x is the current generation.
-// gemini-2.5-* is legacy (retiring Oct 2026).
+// Updated November 2026:
+// - gemini-4-hydrogen: Current-generation general-purpose model (Free & Paid tiers)
+// - gemini-3.8-flash: Workhorse Gemini 3 Flash model (Free & Paid tiers)
+// - gemini-3.6-flash: Stable mid-gen Flash model (Free & Paid tiers)
+// - gemini-3.5-flash-lite: Ultra-fast / lowest-cost Flash-Lite model
+// Note: gemini-3.7-flash auto-routes to 3.8-flash and gemini-3.5-flash auto-routes
+// to 3.6-flash, so keeping them in the fallback chain would just retry the same
+// backend twice. gemini-2.5-* are retiring Dec 1, 2026. gemini-4-argon/neon/carbon
+// require a Paid tier (not included in default Free+Paid fallback pool).
 const MODELS_STRONG_TO_WEAK = [
-    'gemini-3.1-pro-preview',   // Flagship reasoning / complex analysis
-    'gemini-3.8-flash',         // Newest GA flash (Sep 2 2026) — same price/params as 3.7
-    'gemini-3.7-flash',         // Newest GA flash (Aug 13 2026) — best flash quality
-    'gemini-3.6-flash',         // Previous GA flash (Jul 21 2026)
-    'gemini-3.5-flash',         // Older GA flash
-    'gemini-2.5-pro',           // Legacy pro (retiring Oct 2026)
-    'gemini-2.5-flash',         // Legacy flash (retiring Oct 2026)
-    'gemini-3.5-flash-lite',    // Cheapest / high-volume automation
+    'gemini-4-hydrogen',        // Newest general-purpose Gemini 4 (Free + Paid)
+    'gemini-3.8-flash',         // Workhorse Gemini 3 Flash (Free + Paid)
+    'gemini-3.6-flash',         // Stable Gemini 3 Flash (Free + Paid)
+    'gemini-3.5-flash-lite',    // Fastest / cheapest lightweight Flash-Lite
 ];
 const MODELS_WEAK_TO_STRONG = [
-    'gemini-3.5-flash-lite',    // Cheapest / high-volume
-    'gemini-2.5-flash',         // Legacy flash
-    'gemini-3.5-flash',         // Older GA flash
-    'gemini-3.6-flash',         // Previous GA flash
-    'gemini-3.7-flash',         // Previous GA flash (Aug 13 2026)
-    'gemini-3.8-flash',         // Newest GA flash (Sep 2 2026) — best flash quality
-    'gemini-2.5-pro',           // Legacy pro
-    'gemini-3.1-pro-preview',   // Flagship reasoning
+    'gemini-3.5-flash-lite',    // Fastest / cheapest lightweight Flash-Lite
+    'gemini-3.6-flash',         // Stable Gemini 3 Flash
+    'gemini-3.8-flash',         // Workhorse Gemini 3 Flash
+    'gemini-4-hydrogen',        // Newest general-purpose Gemini 4
 ];
 
 const SUPPORTED_MODELS = new Set([
@@ -74,22 +71,50 @@ const SUPPORTED_MODELS = new Set([
     ...MODELS_WEAK_TO_STRONG
 ]);
 
-// Pro models disabled by default (lower free-tier quota)
-const DEFAULT_DISABLED_MODELS = ['gemini-3.1-pro-preview', 'gemini-2.5-pro'];
+const MODEL_DISPLAY_NAMES = {
+    'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+    'gemini-4-argon': 'Gemini 4 Argon',
+    'gemini-4-neon': 'Gemini 4 Neon',
+    'gemini-4-carbon': 'Gemini 4 Carbon',
+    'gemini-3.8-flash': 'Gemini 3.8 Flash',
+    'gemini-3.7-flash': 'Gemini 3.7 Flash',
+    'gemini-3.6-flash': 'Gemini 3.6 Flash',
+    'gemini-3.5-flash': 'Gemini 3.5 Flash',
+    'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
+    'gemini-3.1-pro-preview': 'Gemini 3.1 Pro',
+    'gemini-2.5-flash': 'Gemini 2.5 Flash',
+    'gemini-2.5-pro': 'Gemini 2.5 Pro',
+    'gemini-2.0-flash': 'Gemini 2.0 Flash',
+    'gemini-1.5-flash': 'Gemini 1.5 Flash'
+};
+
+function getModelDisplayName(modelId) {
+    if (!modelId) return 'AI';
+    return MODEL_DISPLAY_NAMES[modelId] || modelId;
+}
+
+// No Pro/paid-only models in default list, so nothing is disabled by default.
+const DEFAULT_DISABLED_MODELS = [];
 
 function normalizeModelId(modelId) {
     if (!modelId) return null;
     // Already supported → pass through
     if (SUPPORTED_MODELS.has(modelId)) return modelId;
+    // Deprecated / auto-routed Gemini 3 models → active canonical targets
+    if (modelId === 'gemini-3.7-flash') return 'gemini-3.8-flash';
+    if (modelId === 'gemini-3.5-flash') return 'gemini-3.6-flash';
     // Deprecated / shutdown models → nearest active equivalent
     if (modelId === 'gemini-2.0-flash') return 'gemini-3.6-flash';
     if (modelId === 'gemini-2.0-flash-thinking-exp') return 'gemini-3.6-flash';
-    if (modelId === 'gemini-2.0-pro-exp') return 'gemini-3.1-pro-preview';
-    if (modelId === 'gemini-1.5-pro') return 'gemini-2.5-pro';
+    if (modelId === 'gemini-2.0-pro-exp') return 'gemini-4-hydrogen';
+    if (modelId === 'gemini-1.5-pro') return 'gemini-4-hydrogen';
+    if (modelId === 'gemini-2.5-flash') return 'gemini-3.5-flash-lite';
+    if (modelId === 'gemini-2.5-pro') return 'gemini-3.8-flash';
+    if (modelId === 'gemini-3.1-pro-preview') return 'gemini-4-hydrogen';
     if (modelId === 'gemini-1.5-flash') return 'gemini-3.6-flash';
-    // Alternate names for current models
-    if (modelId === 'gemini-3-flash-preview') return 'gemini-3.5-flash';
-    if (modelId === 'gemini-3-pro-preview') return 'gemini-3.1-pro-preview';
+    // Alternate preview names
+    if (modelId === 'gemini-3-flash-preview') return 'gemini-3.6-flash';
+    if (modelId === 'gemini-3-pro-preview') return 'gemini-4-hydrogen';
     // 'hybrid' = Auto mode (not a real model)
     if (modelId === 'hybrid') return 'hybrid';
     return null;
@@ -118,13 +143,19 @@ try {
     keyRuntimeState = {};
 }
 
-// Clean up expired runtime states on load so keys with stale cooldowns
-// (e.g. from yesterday's daily-quota 429) are immediately usable again.
+// Clean up expired runtime states and stale inFlight counters on load so keys
+// with stale cooldowns (e.g. from yesterday's daily-quota 429) or leaked
+// inFlight leases from a closed tab are immediately usable again.
 try {
     const _loadNow = Date.now();
     let _stateChanged = false;
     for (const _stateId of Object.keys(keyRuntimeState)) {
         const _st = keyRuntimeState[_stateId];
+        if (!_st || typeof _st !== 'object') continue;
+        if (_st.inFlight) {
+            _st.inFlight = 0;
+            _stateChanged = true;
+        }
         if (_st.disabledUntil && _loadNow >= _st.disabledUntil) {
             delete _st.disabledUntil;
             _stateChanged = true;
@@ -135,6 +166,14 @@ try {
             _st.consecutiveFails = 0;
             _st.consecutive429 = 0;
             _stateChanged = true;
+        }
+        if (_st.modelCooldowns && typeof _st.modelCooldowns === 'object') {
+            for (const _m of Object.keys(_st.modelCooldowns)) {
+                if (_loadNow >= (_st.modelCooldowns[_m] || 0)) {
+                    delete _st.modelCooldowns[_m];
+                    _stateChanged = true;
+                }
+            }
         }
     }
     if (_stateChanged) {
@@ -152,6 +191,19 @@ try {
 try {
     const savedModel = localStorage.getItem(MODEL_RUNTIME_STATE_STORAGE_KEY);
     if (savedModel) modelRuntimeState = JSON.parse(savedModel) || {};
+    const _mNow = Date.now();
+    let _mChanged = false;
+    for (const _m of Object.keys(modelRuntimeState)) {
+        const _ms = modelRuntimeState[_m];
+        if (_ms && _ms.cooldownUntil && _mNow >= _ms.cooldownUntil) {
+            delete _ms.cooldownUntil;
+            _ms.failCount = 0;
+            _mChanged = true;
+        }
+    }
+    if (_mChanged) {
+        localStorage.setItem(MODEL_RUNTIME_STATE_STORAGE_KEY, JSON.stringify(modelRuntimeState));
+    }
 } catch {
     modelRuntimeState = {};
 }
@@ -427,14 +479,25 @@ function getKeyLastNDaysStats(keyId, days = 3) {
     return { req, ok, err, tok, e429, eAuth, e5xx, eTimeout };
 }
 
-function computeKeyScore(keyObj) {
+function computeKeyScore(keyObj, targetModel = null) {
     if (!keyObj || !keyObj.id) return -Infinity;
 
     const state = getKeyState(getKeyStateId(keyObj));
     const now = nowMs();
 
     if (state.disabledUntil && now < state.disabledUntil) return -Infinity;
-    if (state.cooldownUntil && now < state.cooldownUntil) return -1000000 + (state.cooldownUntil - now);
+    if (targetModel && state.modelCooldowns && state.modelCooldowns[targetModel] && now < state.modelCooldowns[targetModel]) {
+        return -Infinity;
+    }
+    if (state.cooldownUntil && now < state.cooldownUntil) {
+        const remaining = state.cooldownUntil - now;
+        // Pacing delay (e.g. <= 2500ms post-success buffer): keep eligible with small penalty so caller can pace it
+        if (remaining <= 2500) {
+            return -1000 - remaining;
+        }
+        // Longer cooldown (rate limit 429 or server error): exclude from ready keys
+        return -Infinity;
+    }
 
     if (state.inFlight && state.inFlight > 0) {
         return -500000 - (state.inFlight * 10000);
@@ -459,9 +522,9 @@ function computeKeyScore(keyObj) {
     return score;
 }
 
-function getOrderedKeys(keys) {
+function getOrderedKeys(keys, targetModel = null) {
     const scored = keys
-        .map(k => ({ k, score: computeKeyScore(k) }))
+        .map(k => ({ k, score: computeKeyScore(k, targetModel) }))
         .filter(x => Number.isFinite(x.score))
         .sort((a, b) => {
             if (b.score !== a.score) return b.score - a.score;
@@ -627,16 +690,27 @@ function markKeyFailure(keyObj, info) {
         // Force re-fetch keys on next call in case the key was rotated in Firebase
         cachedGeminiKeys = [];
         cachedGeminiKeysPromise = null;
+    } else if (info?.type === 'server' && Number(info?.statusCode) === 503) {
+        // ۵۰۳ = کمبود ظرفیتِ «مدل» (نه خرابیِ کلید). طبق مستندات Google ربطی به سهمیه یا کلید ندارد؛
+        // خنک‌سازیِ سراسریِ کلید باعث می‌شد با چند ۵۰۳ همه‌ی کلیدها «در حال استراحت» شوند.
+        // مدل خودش (در abortModelEarly) خنک می‌شود؛ کلید فقط برای همین مدل کوتاه کنار می‌رود.
+        if (info.model) {
+            state.modelCooldowns = { ...(state.modelCooldowns || {}), [info.model]: nowMs() + 800 };
+        }
+        state.consecutiveFails = Math.max(0, (state.consecutiveFails || 1) - 1);
+    } else if (info?.type === 'network') {
+        // قطع/تغییر شبکه‌ی خودِ کاربر تقصیر کلید نیست؛ کلید را خنک نکن.
+        state.consecutiveFails = Math.max(0, (state.consecutiveFails || 1) - 1);
     } else if (info?.type === 'server') {
         const base = 15000;
         const exp = Math.max(0, (state.consecutiveFails || 1) - 1);
         const delay = Math.min(10 * 60 * 1000, base * Math.pow(2, Math.min(6, exp)));
         state.cooldownUntil = nowMs() + delay;
-    } else if (info?.type === 'timeout' || info?.type === 'network') {
-        const base = 12000;
-        const exp = Math.max(0, (state.consecutiveFails || 1) - 1);
-        const delay = Math.min(5 * 60 * 1000, base * Math.pow(2, Math.min(6, exp)));
-        state.cooldownUntil = nowMs() + delay;
+    } else if (info?.type === 'timeout') {
+        // Timeout is a request/model latency issue, NOT a key rate limit.
+        // Do not lock the key into cooldownUntil so it isn't misreported as
+        // "all keys are resting for 5s" on the next try or retry.
+        state.consecutiveFails = Math.max(0, (state.consecutiveFails || 1) - 1);
     } else {
         const base = 2500;
         const exp = Math.max(0, (state.consecutiveFails || 1) - 1);
@@ -676,17 +750,23 @@ function safeJsonParse(str, fallback = []) {
 
 /**
  * Extract text from Gemini response safely
- * gemini-2.5-flash با thinking فعال، parts[0] ممکنه "thought" باشه نه جواب اصلی.
- * از آخر به اول می‌گردیم تا آخرین part غیر-thought رو پیدا کنیم.
+ * Thinking models (Gemini 3.x / 4.x / 2.5) may include "thought" parts before
+ * the actual answer, or split the final answer across multiple non-thought parts.
  */
 function extractResponseText(result) {
     try {
         const parts = result?.candidates?.[0]?.content?.parts || [];
-        for (let i = parts.length - 1; i >= 0; i--) {
-            if (!parts[i].thought && parts[i].text) return parts[i].text;
+        const answerParts = [];
+        for (let i = 0; i < parts.length; i++) {
+            const p = parts[i];
+            if (p && !p.thought && typeof p.text === 'string' && p.text.length > 0) {
+                answerParts.push(p.text);
+            }
         }
-        // fallback: اگه همه thought بودن یا parts خالی بود
-        return parts[0]?.text || null;
+        if (answerParts.length > 0) {
+            return answerParts.join('');
+        }
+        return null;
     } catch {
         return null;
     }
@@ -784,8 +864,12 @@ async function fetchWithRetry(url, options = {}, config = RETRY_CONFIG) {
             const httpMatch = (error?.message || '').toString().match(/^HTTP_(\d+)/);
             if (httpMatch) {
                 const httpStatus = parseInt(httpMatch[1], 10);
+                // 503 = Google capacity overload: let upper layer rotate keys/models immediately without hidden double-retries.
+                if (httpStatus === 503) {
+                    throw error;
+                }
                 if (httpStatus >= 500) {
-                    // 5xx: retry با exponential backoff
+                    // 5xx (non-503): retry با exponential backoff
                     lastError = error;
                     if (attempt < config.maxRetries - 1) {
                         const delay = Math.min(config.maxDelay, config.initialDelay * Math.pow(2, attempt));
@@ -892,7 +976,7 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
 
             // Emergency fallback if all disabled
             if (modelsToTry.length === 0) {
-                modelsToTry = ['gemini-3.6-flash'];
+                modelsToTry = modelOrder.slice(0, 2);
             }
         }
     }
@@ -902,75 +986,140 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
 
     try {
         const now = nowMs();
-        const filtered = modelsToTry.filter(m => {
+        const ready = [];
+        const cooling = [];
+        for (const m of modelsToTry) {
             const st = getModelState(m);
-            return !(st.cooldownUntil && now < st.cooldownUntil);
-        });
-        if (filtered.length > 0) modelsToTry = filtered;
+            if (st.cooldownUntil && now < st.cooldownUntil) {
+                cooling.push(m);
+            } else {
+                ready.push(m);
+            }
+        }
+        // Never drop cooled-down models completely; put ready models first and
+        // keep cooling models at the end as last-resort fallbacks.
+        modelsToTry = ready.concat(cooling);
     } catch {}
 
-    const keysToTryBase = getOrderedKeys(cachedGeminiKeys);
-    
-    let lastError = null;
+    const isQuick = intent === 'quick';
+    const isForegroundRequest = customRetryConfig?.source !== 'auto-word-update';
+    const requestTimeout = customRetryConfig?.timeout || (isQuick ? 25000 : 55000);
+    const effectiveRetryConfig = {
+        ...RETRY_CONFIG,
+        timeout: requestTimeout,
+        maxRetries: customRetryConfig?.maxRetries ?? (isQuick ? 1 : 2)
+    };
 
+    let lastError = null;
     const triedModels = [];
 
+    // 🆕 تشخیصِ دقیقِ «چرا هیچ کلیدی امتحان نشد»: قبلاً وقتی همه‌ی کلیدها برای مدل کنار گذاشته شده بودند
+    // (سهمیه‌ی روزانه‌ی همان مدل، ۴۰۴، کلیدِ غیرفعال‌شده یا استراحت)، حلقه بی‌صدا رد می‌شد و فقط
+    // «All models/keys failed: undefined» چاپ می‌شد؛ در نتیجه رفعِ نقص «بدون خطای API» گزارش می‌شد.
+    const describeNoUsableKey = (model) => {
+        const t = nowMs();
+        let disabled = 0, modelCd = 0, cooling = 0, minWait = Infinity;
+        for (const k of (cachedGeminiKeys || [])) {
+            const st = getKeyState(getKeyStateId(k));
+            if (st.disabledUntil && t < st.disabledUntil) { disabled++; continue; }
+            const mc = st.modelCooldowns && st.modelCooldowns[model];
+            if (mc && t < mc) { modelCd++; minWait = Math.min(minWait, mc - t); continue; }
+            if (st.cooldownUntil && t < st.cooldownUntil) { cooling++; minWait = Math.min(minWait, st.cooldownUntil - t); }
+        }
+        return { total: (cachedGeminiKeys || []).length, disabled, modelCd, cooling, minWait: Number.isFinite(minWait) ? minWait : 0 };
+    };
+    const noKeyNotes = [];
+    // ۵۰۳ = ظرفیتِ سمتِ گوگل: شمارش برای پیامِ دقیق و رفتارِ «تلاشِ مجدد با backoff»
+    let overloadAttempts = 0;
+    const overloadModels = [];
+
     // Try each model
-    for (const model of modelsToTry) {
+    for (let modelIdx = 0; modelIdx < modelsToTry.length; modelIdx++) {
+        const model = modelsToTry[modelIdx];
+        const hasFallbackModel = modelIdx < modelsToTry.length - 1;
         triedModels.push(model);
-        let keysToTry = getOrderedKeys(keysToTryBase);
+        let keysToTry = getOrderedKeys(cachedGeminiKeys, model);
 
         let transientFailCountForModel = 0;
+        let timeoutCountForModel = 0;
         let abortModelEarly = false;
+        let networkTrouble = false;
+
+        // If no keys are immediately ready, check if all keys are in a short cooldown we can wait out
         if (keysToTry.length === 0) {
             const all = cachedGeminiKeys || [];
             let minWait = Infinity;
             for (const k of all) {
                 const st = getKeyState(getKeyStateId(k));
-                const wait = (st.cooldownUntil || 0) - nowMs();
+                if (st.disabledUntil && nowMs() < st.disabledUntil) continue;
+                const waitGlobal = (st.cooldownUntil || 0) - nowMs();
+                const waitModel = (st.modelCooldowns?.[model] || 0) - nowMs();
+                const wait = Math.max(waitGlobal, waitModel);
                 if (wait > 0 && wait < minWait) minWait = wait;
             }
-            if (Number.isFinite(minWait) && minWait > 0 && minWait <= 3000) {
+            if (Number.isFinite(minWait) && minWait > 0 && minWait <= 8000) {
+                console.log(`⏳ [AI] Waiting ${Math.ceil(minWait)}ms for key cooldown on ${model}...`);
                 await new Promise(r => setTimeout(r, minWait));
-                keysToTry = getOrderedKeys(cachedGeminiKeys);
+                if (customRetryConfig?.signal?.aborted) {
+                    throw new DOMException('Aborted', 'AbortError');
+                }
+                keysToTry = getOrderedKeys(cachedGeminiKeys, model);
             }
         }
 
+        // If still no keys available for this model, fall back to the next model in modelsToTry
         if (keysToTry.length === 0) {
-            const all = cachedGeminiKeys || [];
-            let minWait = Infinity;
-            for (const k of all) {
-                const st = getKeyState(getKeyStateId(k));
-                const wait = (st.cooldownUntil || 0) - nowMs();
-                if (wait > 0 && wait < minWait) minWait = wait;
-            }
-            if (Number.isFinite(minWait) && minWait > 0) {
-                throw new Error(`همه کلیدها در حالت کول‌داون هستند. لطفاً حدود ${Math.ceil(minWait / 1000)} ثانیه صبر کنید.`);
-            }
-            throw new Error('هیچ کلید فعالی برای استفاده در دسترس نیست.');
+            try { noKeyNotes.push({ model, ...describeNoUsableKey(model) }); } catch {}
+            continue;
         }
 
         // Try each key for this model
-        for (const keyObj of keysToTry) {
+        for (let keyIdx = 0; keyIdx < keysToTry.length; keyIdx++) {
+            if (customRetryConfig?.signal?.aborted) {
+                throw new DOMException('Aborted', 'AbortError');
+            }
+            const keyObj = keysToTry[keyIdx];
             const st = getKeyState(getKeyStateId(keyObj));
             const nowTry = nowMs();
             if (st.disabledUntil && nowTry < st.disabledUntil) continue;
-            if (st.cooldownUntil && nowTry < st.cooldownUntil) continue;
-            // کوتای روزانه‌ی همین مدل روی همین کلید تمام شده → کلید برای مدل‌های دیگر سالم است
             if (st.modelCooldowns && st.modelCooldowns[model] && nowTry < st.modelCooldowns[model]) continue;
+
+            // Pace rapid sequential requests on the same key instead of dropping the key
+            if (st.cooldownUntil && nowTry < st.cooldownUntil) {
+                const waitMs = st.cooldownUntil - nowTry;
+                if (waitMs > 0 && waitMs <= 2500) {
+                    await new Promise(r => setTimeout(r, waitMs));
+                    if (customRetryConfig?.signal?.aborted) {
+                        throw new DOMException('Aborted', 'AbortError');
+                    }
+                } else {
+                    continue;
+                }
+            }
 
             const releaseLease = acquireKeyLease(keyObj);
 
             try {
                 const apiVersion = model.includes('-exp') ? 'v1alpha' : 'v1beta';
-                const endpoint = `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent?key=${keyObj.value}`;
+                // کلید در هدر می‌رود (نه در آدرس) تا در لاگ کنسول/شبکه/تاریخچه‌ی مرورگر دیده نشود.
+                const endpoint = `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent`;
                 
                 let finalGenerationConfig = { ...generationConfig };
-                // طبق مستندات Google برای همه‌ی مدل‌های Gemini 3.x باید temperature/topP/topK روی مقدار پیش‌فرض بماند؛
-                // کمتر از ۱.۰ ممکن است باعث looping (تکرار بی‌پایان → تایم‌اوت) یا افت کیفیت شود. کدِ برنامه در ده‌ها جا
-                // temperature=0.2..0.7 می‌فرستد، پس اینجا برای سری ۳ حذف می‌شود (مدل‌های 2.5 دست‌نخورده می‌مانند).
-                if (/^gemini-3/i.test(model)) {
+                // طبق مستندات Google برای مدل‌های Gemini 3.x و 4.x باید temperature/topP/topK حذف شوند
+                // و از thinkingConfig.thinkingLevel برای کنترل عمق و زمان تفکر استفاده شود.
+                if (/^gemini-[34]/i.test(model)) {
                     for (const k of ['temperature', 'topP', 'topK', 'top_p', 'top_k']) delete finalGenerationConfig[k];
+                    if (!finalGenerationConfig.thinkingConfig) {
+                        if (isQuick) {
+                            // gemini-3.5-flash-lite and gemini-3.6-flash support minimal;
+                            // gemini-3.8-flash and gemini-4-* require low or higher (minimal causes 400).
+                            const quickLevel = /^(gemini-3\.5-flash-lite|gemini-3\.6-flash)$/i.test(model) ? 'minimal' : 'low';
+                            finalGenerationConfig.thinkingConfig = { thinkingLevel: quickLevel };
+                        } else if (/^gemini-4/i.test(model)) {
+                            // gemini-4-hydrogen defaults to high thinking; medium avoids timeouts on large JSON prompts
+                            finalGenerationConfig.thinkingConfig = { thinkingLevel: 'medium' };
+                        }
+                    }
                 }
                 if (model.includes('thinking')) {
                     delete finalGenerationConfig.response_mime_type;
@@ -980,37 +1129,23 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
 
                 const response = await fetchWithRetry(endpoint, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyObj.value },
                     body: JSON.stringify({ contents: history, generationConfig: finalGenerationConfig }),
                     signal: customRetryConfig?.signal
-                }, RETRY_CONFIG);
+                }, effectiveRetryConfig);
                 
                 const result = await response.json();
                 const text = extractResponseText(result);
                 
                 if (text) {
-                    // Log success and token usage
-                    const usage = extractTokenUsage(result);
-                    window.logApiKeyUsage?.(keyObj.id, true, usage, { statusCode: 200 });
-                    markKeySuccess(keyObj);
-                    try {
-                        const ms = getModelState(model);
-                        ms.failCount = 0;
-                        delete ms.cooldownUntil;
-                        persistModelRuntimeState();
-                    } catch {}
-                    releaseLease();
-                    console.log(`✅ ${model} | Key: ${keyObj.id} | Tokens: ${usage.totalTokens}`);
-
                     const fallbackFrom = triedModels.length > 0 && triedModels[0] !== model ? triedModels[0] : null;
-                    
                     const rawText = (text ?? '').toString();
-                    const cleanedText = rawText.replace(/```json|```/g, '').trim();
+                    const cleanedText = rawText.replace(/```json|```/gi, '').trim();
                     const wantsJson = (generationConfig?.response_mime_type || '').toString().toLowerCase().includes('json');
-                    const looksLikeJson = cleanedText.startsWith('{') || cleanedText.startsWith('[') || rawText.includes('```json');
+                    const looksLikeJson = cleanedText.startsWith('{') || cleanedText.startsWith('[') || /```json/i.test(rawText);
 
+                    let parsedJson = null;
                     if (wantsJson || looksLikeJson) {
-                        let parsedJson = null;
                         const candidates = [];
 
                         if (cleanedText) {
@@ -1033,18 +1168,44 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                             try {
                                 parsedJson = JSON.parse(c);
                                 break;
-                            } catch (e) {}
+                            } catch (e) {
+                                try {
+                                    parsedJson = JSON.parse(c.replace(/,\s*([}\]])/g, '$1'));
+                                    break;
+                                } catch (e2) {}
+                            }
                         }
 
-                        if (parsedJson && typeof parsedJson === 'object') {
-                            parsedJson.usedModel = model;
-                            parsedJson.triedModels = triedModels;
-                            if (fallbackFrom) parsedJson.fallbackFrom = fallbackFrom;
-                            return parsedJson;
+                        if (wantsJson && !(parsedJson && typeof parsedJson === 'object')) {
+                            // پاسخ JSON ناقص/خراب است → به مدل بعدی Failover کن و به‌عنوان موفقیت ثبت نکن
+                            console.warn(`[AI Warning] Malformed/truncated JSON from ${model}, failing over to next model.`);
+                            lastError = new Error('پاسخ JSON نامعتبر یا ناقص از مدل دریافت شد');
+                            releaseLease();
+                            break;
                         }
                     }
 
-                    // Return as enhanced string
+                    // Log success and token usage ONLY after response/JSON validation succeeds
+                    const usage = extractTokenUsage(result);
+                    window.logApiKeyUsage?.(keyObj.id, true, usage, { statusCode: 200 });
+                    markKeySuccess(keyObj);
+                    try {
+                        const ms = getModelState(model);
+                        ms.failCount = 0;
+                        delete ms.cooldownUntil;
+                        persistModelRuntimeState();
+                    } catch {}
+                    releaseLease();
+                    console.log(`✅ ${model} | Key: ${keyObj.id} | Tokens: ${usage.totalTokens}`);
+
+                    if (parsedJson && typeof parsedJson === 'object') {
+                        parsedJson.usedModel = model;
+                        parsedJson.triedModels = triedModels;
+                        if (fallbackFrom) parsedJson.fallbackFrom = fallbackFrom;
+                        return parsedJson;
+                    }
+
+                    // Return as enhanced string (non-JSON text response)
                     const strObj = new String(rawText);
                     strObj.usedModel = model;
                     strObj.triedModels = triedModels;
@@ -1052,7 +1213,15 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                     return strObj;
                 }
 
+                // If text is empty or null (e.g. finishReason MAX_TOKENS or SAFETY)
+                const candidate = result?.candidates?.[0];
+                const finishReason = candidate?.finishReason || result?.promptFeedback?.blockReason;
+                console.warn(`[AI Warning] Empty response text from ${model}. Finish reason:`, finishReason);
+                lastError = new Error(finishReason ? `پاسخ توسط مدل مسدود یا متوقف شد (${finishReason})` : 'پاسخ دریافتی خالی بود');
                 releaseLease();
+                if (finishReason === 'MAX_TOKENS' || finishReason === 'SAFETY' || finishReason === 'RECITATION') {
+                    break;
+                }
             } catch (error) {
                 const info = classifyGeminiError(error);
                 if (info.type === 'abort') {
@@ -1066,36 +1235,76 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                 releaseLease();
                 lastError = error;
 
-                if (info.type === 'server' || info.type === 'timeout' || info.type === 'network') {
-                    transientFailCountForModel++;
-                    if (transientFailCountForModel >= 2) {
-                        abortModelEarly = true;
-                        break;
-                    }
+                if (info.type === 'network') {
+                    // مشکل از شبکه‌ی خودِ کاربر است؛ مدل دیگر/کلید دیگر کمکی نمی‌کند و مدل نباید خنک شود.
+                    networkTrouble = true;
+                    abortModelEarly = true;
+                    break;
                 }
 
-                if (info.type === 'model_not_found') {
-                    console.warn(`🚨 Model ${model} is disabled/not found. Failing this model immediately for this session.`);
-                    modelRuntimeState[model] = modelRuntimeState[model] || {};
-                    modelRuntimeState[model].isFailed = true;
-                    persistModelRuntimeState();
-                    if (localStorage.getItem('preferred_model') === model) {
-                        try { localStorage.setItem('preferred_model', 'hybrid'); } catch {}
+                const __is503 = info.type === 'server' && Number(info.statusCode) === 503;
+                if (__is503) {
+                    overloadAttempts++;
+                    if (!overloadModels.includes(model)) overloadModels.push(model);
+                }
+                if (info.type === 'server') {
+                    transientFailCountForModel++;
+                    const maxAttempts = __is503
+                        ? (hasFallbackModel ? 2 : (isForegroundRequest ? 3 : 2))
+                        : 1;
+                    if (__is503 && transientFailCountForModel < maxAttempts) {
+                        const backoff = hasFallbackModel
+                            ? (850 + Math.floor(Math.random() * 350))
+                            : (1000 * Math.pow(1.6, transientFailCountForModel - 1) + Math.floor(Math.random() * 400));
+                        console.warn(`⏳ ${model}: ۵۰۳ (ظرفیتِ سمتِ گوگل) — تلاشِ مجدد ${transientFailCountForModel}/${maxAttempts - 1} بعد از ${Math.round(backoff)}ms`);
+                        await new Promise(r => setTimeout(r, backoff));
+                        if (customRetryConfig?.signal?.aborted) {
+                            throw new DOMException('Aborted', 'AbortError');
+                        }
+                        if (keyIdx === keysToTry.length - 1) keyIdx--;   // آخرین/تنها کلید: دوباره همان کلید
+                        continue;
                     }
                     abortModelEarly = true;
                     break;
                 }
+                if (info.type === 'timeout') {
+                    timeoutCountForModel++;
+                    // In Auto mode, do not waste another full timeout on a second key for the same stalled model.
+                    if (!hasFallbackModel && timeoutCountForModel < 2 && keyIdx < keysToTry.length - 1) {
+                        console.warn(`⏱️ ${model}: timeout after ${effectiveRetryConfig.timeout}ms on ${keyObj.id}, trying next key`);
+                        continue;
+                    }
+                    console.warn(`⏱️ ${model}: timeout after ${effectiveRetryConfig.timeout}ms, trying next model`);
+                    abortModelEarly = true;
+                    break;
+                }
+
+                if (info.type === 'model_not_found') {
+                    // ۴۰۴ فقط برای «همین کلید و همین مدل» است (گوگل دسترسی مدل‌ها را به‌ازای پروژه محدود کرده).
+                    console.warn(`🚨 ${model} برای کلید ${keyObj.id} در دسترس نیست (۴۰۴)؛ فقط همین جفتِ (کلید، مدل) کنار گذاشته شد.`);
+                    try {
+                        const kst = getKeyState(getKeyStateId(keyObj));
+                        kst.modelCooldowns = { ...(kst.modelCooldowns || {}), [model]: nowMs() + 6 * 60 * 60 * 1000 };
+                        persistKeyRuntimeState();
+                    } catch {}
+                    continue;
+                }
             }
         }
 
+        if (networkTrouble) {
+            console.warn(`🌐 ${model}: خطای شبکه (قطع/تغییر اینترنت)؛ مدل خنک نشد و مدل بعدی هم امتحان نمی‌شود.`);
+            break;
+        }
+
         if (abortModelEarly) {
-            console.warn(`⚠️ ${model}: transient failures detected, falling back early`);
+            console.warn(`⚠️ ${model}: transient failure or overload detected, falling back to next model`);
             try {
                 const ms = getModelState(model);
                 ms.failCount = (ms.failCount || 0) + 1;
-                const base = 60000;
-                const exp = Math.max(0, (ms.failCount || 1) - 1);
-                const delay = Math.min(30 * 60 * 1000, base * Math.pow(2, Math.min(4, exp)));
+                const delay = isForegroundRequest
+                    ? Math.min(30 * 1000, 20000 * Math.pow(1.25, Math.min(2, (ms.failCount || 1) - 1)))
+                    : Math.min(45 * 1000, 15000 * Math.pow(1.5, Math.min(3, (ms.failCount || 1) - 1)));
                 ms.cooldownUntil = nowMs() + delay;
                 persistModelRuntimeState();
             } catch {}
@@ -1103,18 +1312,111 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
         }
         
         // All keys failed for this model, try next
-        console.warn(`⚠️ ${model}: all keys failed`);
+        console.warn(`⚠️ ${model}: all keys failed, trying next model`);
     }
 
     // All models and keys failed
-    console.error("❌ All models/keys failed:", lastError?.message);
-    
-    if (lastError?.message?.includes('429')) {
-        throw new Error("ظرفیت استفاده تکمیل شده است. لطفاً کمی صبر کنید.");
+    if (!lastError && noKeyNotes.length > 0) {
+        // هیچ درخواستی ارسال نشد چون هیچ کلیدِ قابل‌استفاده‌ای نبود → خطای توضیح‌دار (نه «undefined»)
+        const worst = noKeyNotes.reduce((a, b) => ((b.minWait || 0) > (a.minWait || 0) ? b : a), noKeyNotes[0]);
+        const waitMs = Math.max(0, ...noKeyNotes.map(n => n.minWait || 0));
+        const parts = [];
+        if (worst.modelCd) parts.push(`${worst.modelCd} کلید برای مدل ${worst.model} در محدودیتِ سهمیه/۴۰۴ هستند`);
+        if (worst.cooling) parts.push(`${worst.cooling} کلید در حالت استراحت‌اند`);
+        if (worst.disabled) parts.push(`${worst.disabled} کلید غیرفعال شده‌اند (خطای احراز هویت)`);
+        const modelsTxt = noKeyNotes.map(n => n.model).join('، ');
+        let msg;
+        if (waitMs > 0 && waitMs <= 5 * 60 * 1000) {
+            msg = `همه کلیدها در حالت استراحت هستند. لطفاً حدود ${Math.ceil(waitMs / 1000)} ثانیه صبر کنید.`;
+        } else if (waitMs > 0) {
+            const until = new Date(nowMs() + waitMs).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+            msg = `هیچ کلیدِ قابل‌استفاده‌ای برای مدل(های) ${modelsTxt} نیست (${parts.join('؛ ')}). حدود ${Math.ceil(waitMs / 60000)} دقیقه دیگر (نزدیک ساعت ${until}) آزاد می‌شود؛ یا در تنظیمات یک مدل دیگر را فعال کنید.`;
+        } else {
+            msg = `هیچ کلیدِ قابل‌استفاده‌ای برای مدل(های) ${modelsTxt} نیست (${parts.join('؛ ') || 'همه‌ی کلیدها کنار گذاشته شده‌اند'}).`;
+        }
+        console.error('❌ No usable API key:', { models: modelsTxt, ...worst });
+        const err = new Error(msg);
+        err.apiUnavailable = true;
+        err.retryAfterMs = waitMs;
+        err.noUsableKey = true;
+        throw err;
+    }
+    console.error("❌ All models/keys failed:", lastError?.message || '(بدون خطا: هیچ درخواستی ارسال نشد)');
+
+    const disabledHint = (preferredModel === 'hybrid' && disabledModels.length > 0)
+        ? ` (توجه: مدل‌های ${disabledModels.join('، ')} در تنظیمات شما غیرفعال هستند و امتحان نشدند.)`
+        : '';
+
+    if (overloadAttempts > 0 && /503|UNAVAILABLE|high demand/i.test(String(lastError?.message || ''))) {
+        const err = new Error(
+            `سرورهای گوگل برای مدل ${overloadModels.join('، ')} در حال حاضر شلوغ‌اند (خطای ۵۰۳: کمبود ظرفیتِ سمتِ گوگل؛ مشکل از کلید یا اپ نیست). ` +
+            `${overloadAttempts} بار با backoff تلاش شد. چند ثانیه بعد «تلاش مجدد» را بزنید؛ اگر ادامه داشت، در تنظیمات یک مدل دیگر را هم فعال کنید تا اپ خودکار به آن سوئیچ کند.${disabledHint}`
+        );
+        err.apiOverloaded = true;
+        err.statusCode = 503;
+        throw err;
+    }
+
+    const all = cachedGeminiKeys || [];
+    const nowEnd = nowMs();
+    let activeKeyCount = 0;
+    let coolingActiveKeyCount = 0;
+    let disabledAuthKeyCount = 0;
+    let minWaitOverall = Infinity;
+    for (const k of all) {
+        const st = getKeyState(getKeyStateId(k));
+        if (st.disabledUntil && nowEnd < st.disabledUntil) {
+            disabledAuthKeyCount++;
+            continue;
+        }
+        activeKeyCount++;
+        const wait = (st.cooldownUntil || 0) - nowEnd;
+        // Ignore the tiny 500ms post-success pacing delay; only count genuine error/rate-limit cooldowns
+        if (wait > 1000 && st.lastError?.type === 'rate_limit') {
+            coolingActiveKeyCount++;
+            if (wait < minWaitOverall) minWaitOverall = wait;
+        }
+    }
+
+    const lastInfo = lastError ? classifyGeminiError(lastError) : null;
+    if (
+        activeKeyCount > 0 &&
+        coolingActiveKeyCount === activeKeyCount &&
+        Number.isFinite(minWaitOverall) &&
+        minWaitOverall > 0 &&
+        (!lastInfo || lastInfo.type === 'rate_limit')
+    ) {
+        const err = new Error(`همه کلیدها در حالت استراحت هستند. لطفاً حدود ${Math.ceil(minWaitOverall / 1000)} ثانیه صبر کنید.`);
+        err.apiUnavailable = true;
+        err.retryAfterMs = minWaitOverall;
+        err.statusCode = 429;
+        throw err;
+    }
+
+    if (lastInfo?.type === 'auth' || (activeKeyCount === 0 && disabledAuthKeyCount > 0)) {
+        const err = new Error("کلیدهای API توسط گوگل رد شدند (خطای احراز هویت ۴۰۱/۴۰۳). لطفاً کلیدهای معتبر را در تنظیمات Firebase بررسی کنید.");
+        err.statusCode = lastInfo?.statusCode || 403;
+        throw err;
+    }
+
+    if (lastInfo?.type === 'rate_limit') {
+        const err = new Error("ظرفیت استفاده از کلیدهای هوش مصنوعی تکمیل شده است. لطفاً کمی صبر کنید.");
+        err.statusCode = 429;
+        err.apiUnavailable = true;
+        throw err;
+    }
+
+    if (lastInfo?.type === 'timeout') {
+        const err = new Error("پاسخ‌دهی مدل‌های هوش مصنوعی بیش از حد طول کشید (Timeout). لطفاً دوباره تلاش کنید.");
+        err.code = 'TIMEOUT';
+        throw err;
+    }
+
+    if (lastInfo?.type === 'model_not_found') {
+        throw new Error("مدل‌های انتخاب‌شده روی کلیدهای فعلی در دسترس نیستند (خطای ۴۰۴). در تنظیمات مدل دیگری یا Auto را انتخاب کنید.");
     }
     
-    // TEMPORARY DEBUG: Throw the exact error message so we can see what Google API is complaining about
-    throw new Error(`خطای API گوگل: ${lastError?.message || 'نامشخص'}`);
+    throw new Error(`خطای API گوگل: ${lastError?.message || 'پاسخی از مدل‌های هوش مصنوعی دریافت نشد'}`);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1122,10 +1424,16 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
 // ═══════════════════════════════════════════════════════════════════
 
 function displayErrorWithRetry(error, retryCallback, containerElement, dismissCallback = null) {
+    const safeMsg = String(error?.message || error || 'خطای نامشخص')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     containerElement.innerHTML = `
         <div class="p-4 bg-red-50 dark:bg-red-900/30 text-red-800 dark:text-red-200 rounded border border-red-200 dark:border-red-800">
             <p class="font-bold text-sm">خطا</p>
-            <p class="text-xs mt-1">${error.message}</p>
+            <p class="text-xs mt-1">${safeMsg}</p>
             <div class="flex gap-2 mt-2">
                 <button class="retry-btn bg-red-600 text-white px-3 py-1 rounded text-xs hover:bg-red-700">تلاش مجدد</button>
                 <button class="dismiss-btn bg-gray-300 dark:bg-gray-600 text-gray-800 dark:text-gray-200 px-3 py-1 rounded text-xs hover:bg-gray-400">بستن</button>
@@ -1152,16 +1460,92 @@ function displayErrorWithRetry(error, retryCallback, containerElement, dismissCa
 // OTHER API FUNCTIONS
 // ═══════════════════════════════════════════════════════════════════
 
-async function callGoogleTranslateAPI(term, targetLang, options = {}) {
-    const sourceLang = String(options?.sourceLang || 'auto').trim() || 'auto';
-    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(term)}`;
-    const response = await fetch(url, { signal: options?.signal });
-    
-    if (!response.ok) {
-        throw new Error('Google Translate connection failed');
+function extractGoogleTranslateText(payload, provider) {
+    if (!payload) return '';
+    if (provider === 'gtx') {
+        if (Array.isArray(payload?.[0])) {
+            return payload[0]
+                .map(seg => (Array.isArray(seg) && typeof seg[0] === 'string') ? seg[0] : '')
+                .join('')
+                .trim();
+        }
+        return '';
     }
-    
-    return await response.json();
+    if (provider === 'dict-chrome-ex') {
+        if (Array.isArray(payload)) {
+            if (typeof payload[0] === 'string') {
+                return payload.filter(x => typeof x === 'string').join('').trim();
+            }
+            if (Array.isArray(payload[0])) {
+                return payload
+                    .map(item => (Array.isArray(item) && typeof item[0] === 'string') ? item[0] : '')
+                    .join('')
+                    .trim();
+            }
+        }
+        return '';
+    }
+    if (provider === 'mymemory') {
+        if (payload?.responseStatus && Number(payload.responseStatus) !== 200) return '';
+        const text = String(payload?.responseData?.translatedText || '').trim();
+        if (!text || /MYMEMORY WARNING|INVALID LANGUAGE PAIR|NO QUERY SPECIFIED/i.test(text)) return '';
+        return text;
+    }
+    return '';
+}
+
+async function callGoogleTranslateAPI(term, targetLang, options = {}) {
+    const cleanTerm = String(term || '').trim();
+    if (!cleanTerm) throw new Error('Empty term');
+    const sourceLang = String(options?.sourceLang || 'auto').trim() || 'auto';
+    const providers = [
+        {
+            name: 'gtx',
+            url: `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(cleanTerm)}`
+        },
+        {
+            name: 'dict-chrome-ex',
+            url: `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${encodeURIComponent(sourceLang)}&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(cleanTerm)}`
+        }
+    ];
+    if (sourceLang !== 'auto') {
+        providers.push({
+            name: 'mymemory',
+            url: `https://api.mymemory.translated.net/get?q=${encodeURIComponent(cleanTerm)}&langpair=${encodeURIComponent(`${sourceLang}|${targetLang}`)}`
+        });
+    }
+
+    let lastErr = null;
+    for (const provider of providers) {
+        if (options?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const controller = new AbortController();
+        const onAbort = () => controller.abort();
+        if (options?.signal) options.signal.addEventListener('abort', onAbort, { once: true });
+        const timeoutId = setTimeout(() => controller.abort(), 6000);
+        try {
+            const response = await fetch(provider.url, { signal: controller.signal });
+            if (!response.ok) {
+                lastErr = new Error(`${provider.name} HTTP ${response.status}`);
+                continue;
+            }
+            const json = await response.json();
+            const translatedText = extractGoogleTranslateText(json, provider.name);
+            if (!translatedText) {
+                lastErr = new Error(`${provider.name} returned empty translation`);
+                continue;
+            }
+            return provider.name === 'gtx' ? json : [[[translatedText, cleanTerm]]];
+        } catch (err) {
+            if (err?.name === 'AbortError' && options?.signal?.aborted) throw err;
+            lastErr = err;
+        } finally {
+            clearTimeout(timeoutId);
+            if (options?.signal) options.signal.removeEventListener('abort', onAbort);
+        }
+    }
+    const finalErr = new Error('سرویسِ ترجمه‌ی گوگل موقتاً پاسخ نداد (این یک قطعیِ لحظه‌ای است، نه مشکلِ کلید یا سهمیه).');
+    finalErr.cause = lastErr;
+    throw finalErr;
 }
 
 async function checkVersion() {
@@ -1179,7 +1563,27 @@ async function checkVersion() {
 // EXPORTS
 // ═══════════════════════════════════════════════════════════════════
 
+// 🆕 پاک‌کردنِ کولداون‌های محلیِ کلید/مدل (به‌جز کلیدهای غیرفعال‌شده به‌خاطر خطای احراز هویت).
+// از کنسول: APIUtils.clearAiCooldowns()
+function clearAiCooldowns() {
+    let n = 0;
+    try {
+        for (const id of Object.keys(keyRuntimeState || {})) {
+            const st = keyRuntimeState[id];
+            if (!st) continue;
+            if (st.cooldownUntil && !(st.disabledUntil && st.disabledUntil > nowMs())) { delete st.cooldownUntil; n++; }
+            if (st.modelCooldowns && Object.keys(st.modelCooldowns).length) { st.modelCooldowns = {}; n++; }
+            st.consecutiveFails = 0;
+        }
+        persistKeyRuntimeState();
+        for (const m of Object.keys(modelRuntimeState || {})) { delete modelRuntimeState[m].cooldownUntil; }
+        persistModelRuntimeState();
+    } catch {}
+    return n;
+}
+
 window.APIUtils = {
+    clearAiCooldowns,
     fetchWithRetry,
     callGeminiAPIWithRetry,
     callGoogleTranslateAPI,
@@ -1188,6 +1592,10 @@ window.APIUtils = {
     ensureGeminiKeysLoaded,
     refreshApiKeyStats,
     warmupGeminiResources,
+    normalizeModelId,
+    getModelDisplayName,
+    MODEL_DISPLAY_NAMES,
+    SUPPORTED_MODELS,
     ERROR_TYPES,
     ERROR_MESSAGES,
     MODELS_STRONG_TO_WEAK,

@@ -1,5 +1,6 @@
 
-const CACHE_NAME = 'facit-cache-v14.7.4';
+const CACHE_NAME = 'facit-cache-v15.0.5';
+const PERSISTENT_CACHE_PREFIXES = ['facit-pronunciation-audio-'];
 const DEBUG = false;
 const URLS_TO_CACHE = [
   '/',
@@ -18,6 +19,7 @@ const URLS_TO_CACHE = [
   'vendor/fontawesome/webfonts/fa-regular-400.woff2',
   'vendor/fontawesome/webfonts/fa-solid-900.woff2',
   'vendor/chartjs/chart.umd.min.js',
+  'vendor/firebase-bundle.js',
   'icons/FACIT.png',
   'icons/icon-192x192.png',
   'icons/icon-512x512.png'
@@ -91,8 +93,8 @@ self.addEventListener('fetch', event => {
     return;
   }
 
-  // Always fetch FontAwesome fresh to avoid icon loading issues
-  if (url.includes('font-awesome')) {
+  // Cache-first with background refresh for FontAwesome assets
+  if (url.includes('fontawesome') || url.includes('font-awesome')) {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_NAME);
       const cached = await cache.match(req);
@@ -137,14 +139,17 @@ self.addEventListener('fetch', event => {
   // Cache-first for other requests (static assets, APIs fallback)
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
+    const hasSearch = (() => {
+      try { return Boolean(new URL(url).search); } catch { return false; }
+    })();
     const cached = isSameOrigin
-      ? await cache.match(req, { ignoreSearch: true })
+      ? (await cache.match(req)) || (await cache.match(req, { ignoreSearch: true }))
       : await cache.match(req);
 
     const fetchPromise = fetch(req).then(res => {
       if (res && (res.ok || res.type === 'opaque') && req.method === 'GET') {
         let cacheKey = req;
-        if (isSameOrigin) {
+        if (isSameOrigin && !hasSearch) {
           try {
             const u = new URL(req.url);
             cacheKey = new Request(u.origin + u.pathname, { method: 'GET' });
@@ -175,12 +180,15 @@ self.addEventListener('activate', event => {
       
       return Promise.all(
         cacheNames.map(cacheName => {
-          // حذف هر کشی که نام آن با CACHE_NAME فعلی متفاوت است
-          if (cacheName !== CACHE_NAME) {
+          // حذف کش‌های قدیمی اپ، ولی حفظ کش دائمی فایل‌های صوتی تلفظ
+          if (
+            cacheName !== CACHE_NAME &&
+            !PERSISTENT_CACHE_PREFIXES.some(prefix => cacheName.startsWith(prefix))
+          ) {
             if (DEBUG) console.log('🗑️ Deleting old cache:', cacheName);
             return caches.delete(cacheName);
           }
-          if (DEBUG) console.log('✅ Keeping current cache:', CACHE_NAME);
+          if (DEBUG) console.log('✅ Keeping cache:', cacheName);
         })
       );
     }).then(() => {

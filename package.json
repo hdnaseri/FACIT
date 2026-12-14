@@ -4,7 +4,8 @@
   "scripts": {
     "build:css": "tailwindcss -c tailwind.config.js -i ./src/tailwind.css -o ./public/tailwind.css --minify",
     "copy:vendor": "node ./scripts/copy-vendor.mjs",
-    "build:public": "npm run build:css && npm run copy:vendor"
+    "build:public": "npm run build:css && npm run copy:vendor",
+    "deploy:rules": "firebase deploy --only firestore:rules"
   },
   "devDependencies": {
     "@fortawesome/fontawesome-free": "^6.5.1",
