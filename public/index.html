@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.5"></script>
+    <script src="api-utils-v2.js?v=15.0.6"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3639,7 +3639,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.5';
+        const APP_VERSION = '15.0.6';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -13077,7 +13077,12 @@ Conversation History:
             if ('caches' in window) {
                 try {
                     const cache = await caches.open(PRONUNCIATION_CACHE_NAME);
-                    const response = await cache.match(getPronunciationCacheRequest(text, lang));
+                    let response = await cache.match(getPronunciationCacheRequest(text, lang));
+                    if (!response?.ok) {
+                        // fallback برای فایل‌های صوتی قبلاً کش‌شده با آدرس پروکسی قدیمی
+                        const legacyKey = encodeURIComponent(getPronunciationCacheKey(text, lang));
+                        response = await cache.match(new Request(`${PRONUNCIATION_PROXY_BASE_URL}/__cache__/pronunciation/${legacyKey}.mp3`, { method: 'GET' }));
+                    }
                     if (response?.ok) {
                         const audioBlob = await response.blob();
                         if (audioBlob.size) {
@@ -14471,6 +14476,7 @@ Conversation History:
             activePronunciationObjectUrl = null;
         }
 
+        let activeHtmlAudioTimeoutId = null;
         function stopPronunciationPlayback() {
             if (activePronunciationSource) {
                 try { activePronunciationSource.stop(0); } catch (e) {}
@@ -14573,7 +14579,6 @@ Conversation History:
             document.addEventListener('keydown', pronunciationUnlockHandler, true);
         }
 
-        let activeHtmlAudioTimeoutId = null;
         async function playAudioBlobViaHtmlAudio(audioBlob, requestId = null) {
             if (!(audioBlob instanceof Blob) || !audioBlob.size) return false;
             if (requestId != null && !isActivePronunciationRequest(requestId)) return false;
@@ -16840,7 +16845,7 @@ Conversation History:
                     const payload = line.replace(/^(?:•\s*)?حرف\s+اضافه\s*:\s*/i, '').trim();
                     if (!payload) continue;
                     const parts = String(payload || '')
-                        .split(/\s*(?:،|,|\s+و\s+|\s+and\s+)\s*/i)
+                        .split(/(?:\s*[،,]\s*|\s+(?:و|and)\s+)/i)
                         .map(v => String(v || '').trim())
                         .filter(Boolean);
                     for (const part of parts) {
@@ -29595,9 +29600,9 @@ CRITICAL — HOMOGRAPH DISAMBIGUATION: The user was shown multiple unrelated lex
         function textIncludesAllowingReflexiveVariant(haystack, needle) {
             if (!haystack || !needle) return false;
             if (haystack.includes(needle)) return true;
-            if (!/(?<!\p{L})sig(?!\p{L})/u.test(needle)) return false;
+            if (!/(?:^|[^\p{L}])sig(?=[^\p{L}]|$)/u.test(needle)) return false;
             return ['mig', 'dig', 'os', 'jer'].some((pronoun) => {
-                const variant = needle.replace(/(?<!\p{L})sig(?!\p{L})/gu, pronoun);
+                const variant = needle.replace(/(^|[^\p{L}])sig(?=[^\p{L}]|$)/gu, `$1${pronoun}`);
                 return variant !== needle && haystack.includes(variant);
             });
         }
@@ -51953,7 +51958,7 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
             const x = String(t || '').trim();
             if (!x) return false;
             if (__hasForeignScript(x)) return true;
-            if (/(?<!\p{L})(\p{L}+)\s+\1(?!\p{L})/iu.test(x)) return true; // «at at lægge» (سازگار با æøå و فارسی)
+            if (/(?:^|[^\p{L}])(\p{L}+)\s+\1(?=[^\p{L}]|$)/iu.test(x)) return true; // «at at lægge» (سازگار با æøå، فارسی و سافاری قدیمی)
             if (/\([^)]*\)\s*$/.test(x) && x.length > 3 && !/^\(/.test(x)) return true; // «at skyde (om video)»
             return false;
         }
@@ -57757,7 +57762,8 @@ Return ONLY the word/phrase itself. Nothing else.`;
         async function saveProficiencyResult() {
             if (!currentUser || currentQuizType !== 'proficiency') return;
             const dataString = loadProficiencyFromLocalWithMigration();
-            const cefrLevel = dataString ? JSON.parse(dataString).level : 'N/A';
+            const parsedProf = (() => { try { return dataString ? JSON.parse(dataString) : null; } catch (e) { return null; } })();
+            const cefrLevel = (parsedProf && parsedProf.level) ? parsedProf.level : 'N/A';
 
             try {
                 await addDoc(proficiencyResultsCollectionRef, {
@@ -57820,48 +57826,66 @@ Return ONLY the word/phrase itself. Nothing else.`;
         }
 
         updateAppBtn.addEventListener('click', async () => {
+            const withTimeout = (promise, ms) => Promise.race([
+                Promise.resolve(promise).catch(() => null),
+                new Promise((resolve) => setTimeout(() => resolve(null), ms))
+            ]);
+            const forceBtn = document.getElementById('force-update-app-btn');
             try {
-                // 1. حذف کش‌های قدیمی اپ با حفظ کش دائمی فایل‌های صوتی تلفظ
+                updateAppBtn.disabled = true;
+                if (forceBtn) {
+                    forceBtn.disabled = true;
+                    forceBtn.textContent = 'در حال بروزرسانی...';
+                }
+            } catch (_) {}
+
+            try {
+                // 1. حذف کش‌های قدیمی اپ با حفظ کش دائمی فایل‌های صوتی تلفظ (با تایم‌اوت تا هرگز قفل نشود)
                 if ('caches' in window) {
-                    const cacheNames = await caches.keys();
-                    const cachesToDelete = cacheNames.filter(name => !String(name || '').startsWith('facit-pronunciation-audio-'));
-                    console.log('🗑️ Deleting app caches (preserving pronunciation audio):', cachesToDelete);
-                    await Promise.all(cachesToDelete.map(name => caches.delete(name)));
-                    console.log('✅ App caches deleted');
+                    await withTimeout((async () => {
+                        const cacheNames = await caches.keys();
+                        const cachesToDelete = cacheNames.filter(name => !String(name || '').startsWith('facit-pronunciation-audio-'));
+                        console.log('🗑️ Deleting app caches (preserving pronunciation audio):', cachesToDelete);
+                        await Promise.all(cachesToDelete.map(name => caches.delete(name)));
+                        console.log('✅ App caches deleted');
+                    })(), 2500);
                 }
 
-                // 2. فعال‌سازی Service Worker جدید بدون unregister کردنِ نسخه‌ی منتظر
+                // 2. بررسی و فعال‌سازی Service Worker جدید با تایم‌اوت سخت (تا هرگز روی update() گیر نکند)
                 if ('serviceWorker' in navigator) {
-                    const registrations = await navigator.serviceWorker.getRegistrations();
-                    let triggeredSkipWaiting = false;
-                    for (const registration of registrations) {
-                        if (registration.waiting) {
-                            triggeredSkipWaiting = true;
-                            registration.waiting.postMessage({ type: 'SKIP_WAITING' });
-                        } else {
-                            try { await registration.update(); } catch (_) {}
+                    await withTimeout((async () => {
+                        const registrations = await navigator.serviceWorker.getRegistrations();
+                        let triggeredSkipWaiting = false;
+                        for (const registration of registrations) {
+                            await withTimeout(registration.update(), 2000);
+                            if (registration.installing) {
+                                await new Promise((resolve) => {
+                                    const inst = registration.installing;
+                                    if (!inst) { resolve(); return; }
+                                    const done = () => resolve();
+                                    inst.addEventListener('statechange', () => {
+                                        if (inst.state === 'installed' || inst.state === 'activated' || inst.state === 'redundant') done();
+                                    });
+                                    setTimeout(done, 2000);
+                                });
+                            }
                             if (registration.waiting) {
                                 triggeredSkipWaiting = true;
                                 registration.waiting.postMessage({ type: 'SKIP_WAITING' });
                             }
                         }
-                    }
-                    if (triggeredSkipWaiting) {
-                        await new Promise((resolve) => {
-                            let settled = false;
-                            const done = () => { if (!settled) { settled = true; resolve(); } };
-                            navigator.serviceWorker.addEventListener('controllerchange', done, { once: true });
-                            setTimeout(done, 1500);
-                        });
-                    }
+                        if (triggeredSkipWaiting) {
+                            await new Promise((resolve) => {
+                                let settled = false;
+                                const done = () => { if (!settled) { settled = true; resolve(); } };
+                                navigator.serviceWorker.addEventListener('controllerchange', done, { once: true });
+                                setTimeout(done, 1200);
+                            });
+                        }
+                    })(), 4000);
                 }
 
                 // 3. پاک کردن localStorage مربوط به کش API
-                // نکته: 'cachedGeminiKeys' فقط یک متغیر داخل-حافظه‌ای در api-utils.js
-                // بود و هیچ‌وقت واقعاً در localStorage ذخیره نمی‌شد؛ چیزی که واقعاً
-                // باعث گیر ماندن کلیدهای قدیمی/غیرفعال می‌شه، وضعیت اجرایی هر کلید
-                // (کول‌داون، غیرفعال‌شدن بعد از خطای احراز هویت و...) است که این‌ها
-                // پاک می‌شن تا کلیدهای تازه بدون سابقه‌ی قبلی امتحان بشن.
                 localStorage.removeItem('cachedGeminiKeys');
                 localStorage.removeItem('facit_gemini_key_runtime_state_v1');
                 localStorage.removeItem('facit_gemini_key_selector_meta_v1');
@@ -57876,12 +57900,11 @@ Return ONLY the word/phrase itself. Nothing else.`;
                     }
                 } catch (e) {}
 
-                // 4. بارگذاری مجدد صفحه با پاک کردن کش
-                window.location.reload(true);
+                // 4. بارگذاری مجدد قطعی صفحه
+                window.location.reload();
             } catch (error) {
                 console.error('❌ Update error:', error);
-                // در صورت خطا، فقط reload کن
-                window.location.reload(true);
+                window.location.reload();
             }
         });
 
