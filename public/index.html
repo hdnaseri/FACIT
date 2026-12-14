@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.9"></script>
+    <script src="api-utils-v2.js?v=15.0.10"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.9';
+        const APP_VERSION = '15.0.10';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -15993,10 +15993,33 @@ Conversation History:
             }
         }
 
+        function __stripUndefinedDeep(value) {
+            if (value === undefined) return undefined;
+            if (value === null || typeof value !== 'object') return value;
+            if (Array.isArray(value)) {
+                return value.map((item) => __stripUndefinedDeep(item)).filter((item) => item !== undefined);
+            }
+            // Preserve Firestore FieldValue / Date / non-plain objects untouched
+            const proto = Object.getPrototypeOf(value);
+            if (proto !== Object.prototype && proto !== null) return value;
+            const out = {};
+            for (const k of Object.keys(value)) {
+                const v = __stripUndefinedDeep(value[k]);
+                if (v !== undefined) out[k] = v;
+            }
+            return out;
+        }
+
         function buildGlobalWordPayload(originalTerm, aiData, extra = {}) {
             const safeOriginalTerm = String(originalTerm || '').trim();
-            const safeAiData = sanitizeWordAiDataForStorage(aiData, safeOriginalTerm);
-            const resolvedPromptVersion = String(safeAiData?.promptVersion || extra?.promptVersion || '').trim();
+            const safeAiData = __stripUndefinedDeep(sanitizeWordAiDataForStorage(aiData, safeOriginalTerm));
+            const safeExtra = {};
+            if (extra && typeof extra === 'object') {
+                for (const k of Object.keys(extra)) {
+                    if (extra[k] !== undefined) safeExtra[k] = __stripUndefinedDeep(extra[k]);
+                }
+            }
+            const resolvedPromptVersion = String(safeAiData?.promptVersion || safeExtra?.promptVersion || '').trim();
             const __payload = {
                 aiData: safeAiData,
                 originalTerm: safeOriginalTerm,
@@ -16005,7 +16028,7 @@ Conversation History:
                 searchPrefixes: buildGlobalSearchPrefixes(safeOriginalTerm, safeAiData),
                 promptVersion: resolvedPromptVersion || null,
                 updatedAt: serverTimestamp(),
-                ...extra
+                ...safeExtra
             };
             // 🔗 لینک تلفظ‌ها داخل خودِ مدخل جامع (فقط اشاره‌گر: متن + هش + سطل؛ نه خودِ صدا تا بانک جامع سنگین نشود).
             // صدای هر اشاره‌گر در «بانک مشترک تلفظ» فایربیس است و کاربرانی که این مدخل را می‌افزایند، با همین لینک‌ها صدا را می‌گیرند.
@@ -16060,6 +16083,7 @@ Conversation History:
             if (!txt(payload.originalTerm)) reasons.push('واژه‌ی اصلی خالی است');
             if (!txt(nd.translation)) reasons.push('ترجمه خالی است');
             if (!txt(nd.partOfSpeech)) reasons.push('نوع کلمه خالی است');
+            if (__isStubAiData(nd)) reasons.push('مدخل اسکلتی/ناقص است و مجاز به بازنویسی بانک جامع نیست');
             const ed = existing && existing.aiData && typeof existing.aiData === 'object' ? existing.aiData : null;
             if (ed) {
                 const nv = txt(payload.promptVersion || nd.promptVersion);
@@ -16207,14 +16231,16 @@ Conversation History:
                 if (!aiData || typeof aiData !== 'object') return null;
                 const resolvedTerm = String(aiData.baseForm || aiData.analysisOf || term || '').trim();
                 if (!resolvedTerm) return null;
+                const { __replace, ...cleanExtra } = (extra && typeof extra === 'object') ? extra : {};
                 const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
                 const globalWordRef = doc(db, globalCollectionName, buildGlobalWordDocId(resolvedTerm));
                 const payload = buildGlobalWordPayload(resolvedTerm, aiData, {
                     updatedAt: serverTimestamp(),
                     createdBy: currentUser ? currentUser.uid : 'unknown',
-                    ...extra
+                    ...cleanExtra
                 });
-                return __globalSetDoc(globalWordRef, payload, { merge: true })
+                const writeOpts = __replace ? { __replace: true } : { merge: true };
+                return __globalSetDoc(globalWordRef, payload, writeOpts)
                     .catch(e => console.error('Failed to push word to global db:', e));
             } catch (e) {
                 console.error('Failed to initiate global word push:', e);
@@ -16271,12 +16297,44 @@ Conversation History:
                 }
 
                 if (cmp > 0) {
-                    // نسخه‌ی کاربر جدیدتر است → بانک جامع با آن بروزرسانی شود.
-                    if (localWord.aiData) pushWordToGlobalDb(termForGlobal, localWord.aiData, { promptVersion: localVersion || null });
+                    // نسخه‌ی کاربر جدیدتر است → بانک جامع با آن بروزرسانی شود (جایگزینی کامل با قفل __globalWriteVerdict).
+                    if (localWord.aiData) {
+                        const tombs = [...__wordTombstoneSet(localWord, globalWord)];
+                        pushWordToGlobalDb(termForGlobal, localWord.aiData, {
+                            promptVersion: localVersion || null,
+                            ...(tombs.length ? { removedDerivedTerms: tombs } : {}),
+                            __replace: true
+                        });
+                    }
                     return 'pushed-to-global';
                 }
 
-                // نسخه‌ها برابرند؛ اگر داده‌ی محلی ناقص است، فیلدهای گمشده از جامع تکمیل شود.
+                // نسخه‌ها برابرند: ابتدا بررسی می‌کنیم آیا نسخه‌ی محلی کاربر جدیدتر (تعمیر/بازسازی‌شده) است یا خیر.
+                // اگر کاربر مدال را پس از آخرین آپدیتِ جامع بازسازی/پاکسازی کرده و داده‌اش از فیلترِ محافظتیِ
+                // __globalWriteVerdict عبور کند، نسخه‌ی جدیدترِ محلی با جایگزینی کامل روی جامع می‌نشیند تا
+                // مشتق‌های حذف‌شده دوباره از نسخه‌ی قدیمی جامع برنگردند.
+                try {
+                    const __ms = (t) => { if (!t) return 0; if (typeof t === 'number') return t; if (t instanceof Date) return t.getTime(); if (typeof t.toMillis === 'function') return t.toMillis(); if (typeof t.seconds === 'number') return t.seconds * 1000; const p = Date.parse(t); return isNaN(p) ? 0 : p; };
+                    const __fp = (a) => { try { const o = a || {}; return JSON.stringify([o.translation, o.partOfSpeech, o.examples, o.nounForms, o.adjectiveForms, o.verbConjugations, o.wordFamily, o.collocations, o.explanation, o.synonyms, o.antonyms, o.derivedFormsAnalysis]); } catch (e) { return ''; } };
+                    const lm = __ms(localWord.updatedAt), gm = __ms(globalWord.updatedAt);
+                    const localTombs = __wordTombstoneSet(localWord);
+                    const globalTombs = __wordTombstoneSet(null, globalWord);
+                    const hasNewTombs = [...localTombs].some((t) => !globalTombs.has(t));
+                    const contentChanged = localWord.aiData && __fp(localWord.aiData) !== __fp(globalWord.aiData);
+                    if (localWord.aiData && ((lm && (!gm || lm > gm) && (contentChanged || hasNewTombs)) || hasNewTombs)) {
+                        const mergedTombs = [...__wordTombstoneSet(localWord, globalWord)];
+                        const pushRes = await pushCleanedWordStrict(termForGlobal, localWord.aiData, {
+                            promptVersion: localVersion || globalVersion || null,
+                            ...(mergedTombs.length ? { removedDerivedTerms: mergedTombs } : {})
+                        });
+                        if (pushRes && (pushRes.status === 'replaced' || pushRes.status === 'created')) {
+                            return 'pushed-to-global';
+                        }
+                    }
+                } catch (e) {}
+
+                // نسخه‌ها برابر و محلی جدیدتر نبود (یا از گارد محافظتی رد نشد): اگر داده‌ی محلی ناقص است،
+                // فیلدهای گمشده از جامع تکمیل شود (با اعمال tombstone تا مشتق حذف‌شده برنگردد).
                 if (isWordIncomplete(localWord)) {
                     const mergedWord = mergeLocalWordWithGlobalWord(localWord, globalWord, options.searchedTerm);
                     syncWordIntoLocalCaches(mergedWord, { previousWord: localWord });
@@ -16295,18 +16353,6 @@ Conversation History:
                     if (typeof options.onMerged === 'function') { try { options.onMerged(mergedWord); } catch (e) {} }
                     return 'pulled-from-global';
                 }
-
-                // نسخه‌ها برابر و داده‌ی محلی کامل است: اگر کاربر بعد از آخرین نوشتنِ جامع مدال را بروز کرده و محتوا
-                // فرق دارد، نسخه‌ی تازه‌تر (محلی) باید در جامع بنشیند. اهرمِ __globalWriteVerdict جلوی نسخه‌ی خراب را می‌گیرد.
-                try {
-                    const __ms = (t) => { if (!t) return 0; if (typeof t === 'number') return t; if (t instanceof Date) return t.getTime(); if (typeof t.toMillis === 'function') return t.toMillis(); if (typeof t.seconds === 'number') return t.seconds * 1000; const p = Date.parse(t); return isNaN(p) ? 0 : p; };
-                    const __fp = (a) => { try { const o = a || {}; return JSON.stringify([o.translation, o.partOfSpeech, o.examples, o.nounForms, o.adjectiveForms, o.verbConjugations, o.wordFamily, o.collocations, o.explanation, o.synonyms, o.antonyms]); } catch (e) { return ''; } };
-                    const lm = __ms(localWord.updatedAt), gm = __ms(globalWord.updatedAt);
-                    if (localWord.aiData && lm && gm && lm > gm && __fp(localWord.aiData) !== __fp(globalWord.aiData)) {
-                        pushWordToGlobalDb(termForGlobal, localWord.aiData, { promptVersion: localVersion || null });
-                        return 'pushed-to-global';
-                    }
-                } catch (e) {}
 
                 return 'no-op';
             } catch (e) {
@@ -52392,14 +52438,27 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
             const words = (Array.isArray(localWordsCache) ? localWordsCache : []).filter((w) => w && w.id && w.aiData && !w._deleted);
             const report = { apply, words: 0, terms: 0, failed: [] };
             for (const w of words) {
+                const beforeTerms = __collectDerivedBareTermsOf(w.aiData);
                 const copy = JSON.parse(JSON.stringify(w.aiData));
                 const removed = applyFreshDerivedDedupeAgainstOwnStandaloneWords(copy, w.originalTerm, w.id);
                 if (!removed) continue;
+                const afterTerms = __collectDerivedBareTermsOf(copy);
+                const tombNow = Array.isArray(w.removedDerivedTerms) ? [...w.removedDerivedTerms] : [];
+                beforeTerms.forEach((t) => {
+                    if (!afterTerms.has(t) && !tombNow.includes(t)) tombNow.push(t);
+                });
                 report.words++; report.terms += removed;
                 if (!apply) continue;
                 try {
-                    await updateDoc(doc(db, 'users', currentUser.uid, getWordsCollectionName(), w.id), { aiData: copy, updatedAt: serverTimestamp() });
+                    await updateDoc(doc(db, 'users', currentUser.uid, getWordsCollectionName(), w.id), {
+                        aiData: copy,
+                        ...(tombNow.length ? { removedDerivedTerms: tombNow } : {}),
+                        updatedAt: serverTimestamp()
+                    });
                     w.aiData = copy;
+                    if (tombNow.length) w.removedDerivedTerms = tombNow;
+                    w.updatedAt = new Date();
+                    try { __derivedFlashcardEntriesMemo.delete(w); buildWordDerivedIndexes(w); } catch (e) {}
                     try { __cleanupChangedWordIds.add(w.id); } catch (e) {}
                     await new Promise((res) => setTimeout(res, 120));
                 } catch (e) { report.failed.push(String(w.originalTerm || w.id)); }
@@ -52634,6 +52693,7 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
                     await updateDoc(doc(db, 'users', currentUser.uid, getWordsCollectionName(), w.id), { aiData: copy, removedDerivedTerms: tombNow, ...(nextManualLoser ? { manualDerivedPhrases: nextManualLoser } : {}), ...(nextSrsLoser ? { phraseSrs: nextSrsLoser } : {}), ...(exclChanged ? { excludedSearchedTerms: exclNow } : {}), updatedAt: serverTimestamp() });
                     w.aiData = copy;
                     w.removedDerivedTerms = tombNow;
+                    w.updatedAt = new Date();
                     if (nextManualLoser) { w.manualDerivedPhrases = nextManualLoser; report.movedFlashcards = (report.movedFlashcards || 0) + 1; }
                     if (nextSrsLoser) w.phraseSrs = nextSrsLoser;
                     try { __derivedFlashcardEntriesMemo.delete(w); buildWordDerivedIndexes(w); } catch (e) {}
@@ -52704,24 +52764,53 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
         async function pushCleanedWordStrict(term, aiData, extra = {}) {
             const resolvedTerm = String(aiData.baseForm || aiData.analysisOf || term || '').trim();
             if (!resolvedTerm) return { status: 'skipped' };
-            const ref = doc(db, `global_words_${learningLanguage.toLowerCase()}`, buildGlobalWordDocId(resolvedTerm));
-            const payload = buildGlobalWordPayload(resolvedTerm, aiData, { updatedAt: serverTimestamp(), ...extra });
-            let existing = null;
-            try { const snap = await getDoc(ref); if (snap.exists()) existing = snap.data(); } catch (e) {}
-            const verdict = __globalWriteVerdict(existing, payload);
-            if (!verdict.ok) { console.warn('[global-guard] رد شد (cleanup):', resolvedTerm, verdict.reasons); return { status: 'blocked', reasons: verdict.reasons }; }
-            if (!existing) { await __globalSetDocUnguarded(ref, payload, { merge: true }); return { status: 'created' }; }
-            await __globalSetDocUnguarded(ref, payload, { __replace: true });
-            try {
-                const back = (await getDoc(ref)).data();
-                const tomb = __wordTombstoneSet({ removedDerivedTerms: extra.removedDerivedTerms });
-                const left = [...__collectDerivedBareTermsOf(back && back.aiData)].filter((t) => tomb.has(t));
-                if (left.length) { console.warn('[push-to-global] هنوز در جامع هست:', resolvedTerm, left); return { status: 'unverified', left }; }
-            } catch (e) {}
-            return { status: 'replaced' };
+            const colName = `global_words_${learningLanguage.toLowerCase()}`;
+            const primaryDocId = buildGlobalWordDocId(resolvedTerm);
+            const termDocId = term ? buildGlobalWordDocId(String(term).trim()) : primaryDocId;
+            const docIds = [primaryDocId];
+            if (termDocId && termDocId !== primaryDocId) {
+                try {
+                    const altSnap = await getDoc(doc(db, colName, termDocId));
+                    if (altSnap.exists()) docIds.push(termDocId);
+                } catch (e) {}
+            }
+
+            let overallStatus = 'skipped';
+            for (const docId of docIds) {
+                const ref = doc(db, colName, docId);
+                let existing = null;
+                try { const snap = await getDoc(ref); if (snap.exists()) existing = snap.data(); } catch (e) {}
+                // Merge existing global tombstones + local tombstones so removed derivatives never resurrect
+                const mergedTombs = [...__wordTombstoneSet({ removedDerivedTerms: extra.removedDerivedTerms }, existing)];
+                const mergedExtra = { ...extra, ...(mergedTombs.length ? { removedDerivedTerms: mergedTombs } : {}) };
+                const payload = buildGlobalWordPayload(resolvedTerm, aiData, { updatedAt: serverTimestamp(), ...mergedExtra });
+                const verdict = __globalWriteVerdict(existing, payload);
+                if (!verdict.ok) {
+                    console.warn('[global-guard] رد شد (cleanup):', resolvedTerm, docId, verdict.reasons);
+                    if (docId === primaryDocId) return { status: 'blocked', reasons: verdict.reasons };
+                    continue;
+                }
+                if (!existing) {
+                    await __globalSetDocUnguarded(ref, payload, { merge: true });
+                    if (docId === primaryDocId) overallStatus = 'created';
+                    continue;
+                }
+                await __globalSetDocUnguarded(ref, payload, { __replace: true });
+                if (docId === primaryDocId) overallStatus = 'replaced';
+                try {
+                    const back = (await getDoc(ref)).data();
+                    const tomb = __wordTombstoneSet({ removedDerivedTerms: mergedTombs });
+                    const left = [...__collectDerivedBareTermsOf(back && back.aiData)].filter((t) => tomb.has(t));
+                    if (left.length) {
+                        console.warn('[push-to-global] هنوز در جامع هست:', resolvedTerm, docId, left);
+                        if (docId === primaryDocId) return { status: 'unverified', left };
+                    }
+                } catch (e) {}
+            }
+            return { status: overallStatus };
         }
         async function pushCleanedWordsToGlobalDb(ids) {
-            const report = { pushed: 0, skipped: 0, terms: [], blocked: [], unverified: [] };
+            const report = { pushed: 0, skipped: 0, terms: [], blocked: [], unverified: [], errors: [] };
             for (const id of ids) {
                 try {
                     const w = getLocalWordById(id);
@@ -52737,12 +52826,16 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
                     } catch (e) {}
                     const tombs = Array.isArray(w.removedDerivedTerms) ? w.removedDerivedTerms : [];
                     const r = await pushCleanedWordStrict(term, w.aiData, { promptVersion: ver || null, ...(tombs.length ? { removedDerivedTerms: tombs } : {}) });
-                    if (r.status === 'blocked') { report.blocked.push(term); continue; }
+                    if (r.status === 'blocked') { report.blocked.push({ term, reasons: r.reasons }); continue; }
                     if (r.status === 'unverified') report.unverified.push(term);
                     if (r.status === 'skipped') { report.skipped++; continue; }
                     report.pushed++; report.terms.push(term);
                     await new Promise((res) => setTimeout(res, 80));
-                } catch (e) { report.skipped++; }
+                } catch (e) {
+                    console.warn('[push-to-global] failed for id:', id, e?.message || e);
+                    report.errors.push(String(e?.message || e));
+                    report.skipped++;
+                }
             }
             console.log('[push-to-global]', report);
             return report;
