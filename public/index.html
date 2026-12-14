@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.8"></script>
+    <script src="api-utils-v2.js?v=15.0.9"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.8';
+        const APP_VERSION = '15.0.9';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -11883,6 +11883,55 @@ Before sending your response, YOU MUST check these:
                 return masterPromptTemplate;
             }
         }
+
+        // Cache static systemInstruction per learning language so Gemini's Implicit Prefix Caching
+        // gets a 100% identical ~66K-token prefix on every lookup and retry (instead of invalidating
+        // the prefix at byte 50 by interpolating {term} inside the rules).
+        const __masterPromptSystemInstructionCache = new Map();
+
+        function getMasterPromptSystemInstruction(language) {
+            const lang = String(language || 'Danish').trim() || 'Danish';
+            if (__masterPromptSystemInstructionCache.has(lang)) {
+                return __masterPromptSystemInstructionCache.get(lang);
+            }
+            const scoped = getLanguageScopedMasterPrompt(lang);
+            let staticInstructions = scoped
+                .replace(/\{language\}/g, lang)
+                .replace(/\s*\{user_instructions\}\s*$/g, '')
+                .replace('Analyze the term "{term}" for a Persian-speaking learner.', 'Analyze the searched term provided in the user message for a Persian-speaking learner.')
+                .replace('The searched term is exactly: "{term}".', 'The searched term is the exact term provided in the user message.')
+                .replace('"searchedTerm": "{term}",', '"searchedTerm": "<the exact searched term provided in the user message>",')
+                .replace(/شما '\{term\}' را جستجو کردید/g, "شما '[searched term]' را جستجو کردید")
+                .replace(/`\{term\}`/g, '`searchedTerm`')
+                .replace(/"\{term\}"/g, 'the searched term')
+                .replace(/\{term\}/g, 'the searched term')
+                .trimEnd();
+
+            staticInstructions += `
+
+IMPORTANT: Also add a field "similarWords" to the SAME JSON response.
+Rules for similarWords:
+- Provide up to 5 other real ${lang} words with similar spelling but DIFFERENT meanings.
+- Output format MUST be: "Persian meaning: ${lang} word".
+- If no good matches, return an empty array.
+
+Example:
+"similarWords": ["معنی: word1", "معنی: word2"]`;
+
+            __masterPromptSystemInstructionCache.set(lang, staticInstructions);
+            return staticInstructions;
+        }
+
+        function buildMasterPromptUserMessage(language, promptSearchTerm, userInstructions = '') {
+            const lang = String(language || 'Danish').trim() || 'Danish';
+            const termStr = String(promptSearchTerm || '').trim();
+            const extra = String(userInstructions || '').trim();
+            let msg = `Target language: ${lang}\nSearched term: "${termStr}"\n\nAnalyze the exact searched term "${termStr}" following every rule in the system instructions and return ONLY the complete JSON object (with "searchedTerm": "${termStr}").`;
+            if (extra) {
+                msg += `\n\n${extra}`;
+            }
+            return msg;
+        }
         const correctionPromptTemplate = `You are an intelligent language assistant. Analyze the user input "{term}" for the target language "{language}".
 Determine the user's INTENT and check for spelling.
 If the user input is in Persian (Farsi), consider it "isCorrect": true and "suggestions": [].
@@ -13426,7 +13475,6 @@ Conversation History:
                     } catch (e) {}
                 }
                 while (pronSync.queue.length) {
-                    if (document.visibilityState === 'hidden') break;
                     try { if (navigator.connection && navigator.connection.saveData) break; } catch (e) {}
 
                     const now = Date.now();
@@ -13463,7 +13511,8 @@ Conversation History:
                         pronSync.lastSuccessAt = Date.now();
                         // سرور زنده است؛ مکثِ شکست‌های قبلی (که احتمالاً بخاطر خواب بودنش بود) لغو شود
                         resetPronunciationSyncBackoff();
-                        await new Promise((r) => setTimeout(r, 350));
+                        // در پس‌زمینه (تب hidden) با ریتم آرام‌تر ادامه می‌دهد تا فشاری به سیستم و سرور وارد نشود
+                        await new Promise((r) => setTimeout(r, document.visibilityState === 'hidden' ? 1800 : 350));
                     } else {
                         const lf = window.__ttsLastFailure;
                         const lfMatchesItem = !lf?.term || String(lf.term || '').trim().toLowerCase() === String(item.text || '').trim().toLowerCase();
@@ -13984,7 +14033,6 @@ Conversation History:
             pronCloud.uploading = true;
             try {
                 while (pronCloud.uploadQueue.length && pronCloud.enabled) {
-                    if (document.visibilityState === 'hidden') { schedulePronunciationCloudUpload(30000); break; }
                     // هر دسته = همه‌ی موارد منتظرِ «یک سطل»، تا یک نوشتن برای چندین صدا کافی باشد
                     // صف را بر اساس سطل مرتب می‌کنیم تا هر دسته (۶۰ مورد) چند سطلِ کامل و پشت‌سرهم را پر کند
                     // (تعداد نوشتن‌ها ≈ تعداد سطل‌هاست، نه تعداد صداها).
@@ -14024,7 +14072,7 @@ Conversation History:
                         schedulePronunciationCloudUpload(60000);
                         break;
                     }
-                    await new Promise((r) => setTimeout(r, 400));
+                    await new Promise((r) => setTimeout(r, document.visibilityState === 'hidden' ? 1500 : 400));
                 }
             } finally {
                 pronCloud.uploading = false;
@@ -14118,7 +14166,7 @@ Conversation History:
                         const idx = cursor++;
                         if (idx >= entries.length) return;
                         const [id, want] = entries[idx];
-                        if (!pronCloud.enabled || document.visibilityState === 'hidden') { completed = false; return; }
+                        if (!pronCloud.enabled) { completed = false; return; }
                         let res = null;
                         try { res = await pronCloudFetch('GET', `${base.root}/${PRON_SHARED_PACKS}/${encodeURIComponent(id)}`); }
                         catch (e) { completed = false; return; }
@@ -14142,7 +14190,7 @@ Conversation History:
                                 }, { skipCloudUpload: true });
                             } catch (e) {}
                         }
-                        await new Promise((r) => setTimeout(r, 40));
+                        await new Promise((r) => setTimeout(r, document.visibilityState === 'hidden' ? 250 : 40));
                     }
                 };
                 await Promise.all([worker(), worker(), worker(), worker()]);
@@ -25090,21 +25138,11 @@ Rules:
                         // untouched for cache-key purposes.
                         const matchTerm = stripForceSearchPunctuation(term);
                         const promptSearchTerm = stripForceSearchPunctuation(searchTerm);
-                        const promptTemplate = getLanguageScopedMasterPrompt(learningLanguage);
+                        const masterSystemInstruction = getMasterPromptSystemInstruction(learningLanguage);
+                        const userPrompt = buildMasterPromptUserMessage(learningLanguage, promptSearchTerm, consumeHomographHint(term));
+                        const directCallConfig = { signal: getSearchOperationSignal(opId), systemInstruction: masterSystemInstruction };
 
-                        const mainPrompt = promptTemplate.replace(/{term}/g, promptSearchTerm).replace(/{language}/g, learningLanguage).replace('{user_instructions}', consumeHomographHint(term));
-                        const combinedPrompt = `${mainPrompt}
-
-IMPORTANT: Also add a field "similarWords" to the SAME JSON response.
-Rules for similarWords:
-- Provide up to 5 other real ${learningLanguage} words with similar spelling but DIFFERENT meanings.
-- Output format MUST be: "Persian meaning: ${learningLanguage} word".
-- If no good matches, return an empty array.
-
-Example:
-"similarWords": ["معنی: word1", "معنی: word2"]`;
-
-                        let directData = await callGeminiAPI({ temperature: 0.5, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: combinedPrompt }] }], { signal: getSearchOperationSignal(opId) });
+                        let directData = await callGeminiAPI({ temperature: 0.5, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: userPrompt }] }], directCallConfig);
 
                         // «انصراف» زده شده یا زبان یادگیری تغییر کرده -> نتیجه را دور بریز و مدال باز نکن.
                         if (!isSearchOperationAlive(opId) || learningLanguage !== langAtStart) return;
@@ -25129,9 +25167,9 @@ Example:
                                 includesTerm: aiDataIncludesSearchTerm(directData, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-                                ? `${combinedPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
-                                : `${combinedPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the exact searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalDirectGaps.join('; ') || 'none listed'}.`;
-                            directData = await __callGeminiKeepFirstPass(directData, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], { signal: getSearchOperationSignal(opId) });
+                                ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+                                : `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the exact searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalDirectGaps.join('; ') || 'none listed'}.`;
+                            directData = await __callGeminiKeepFirstPass(directData, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], directCallConfig);
                             if (!isSearchOperationAlive(opId)) return;
                             if (!directData || !directData.translation || !directData.partOfSpeech) {
                                 throw new Error('پاسخ هوش مصنوعی کامل نیست. لطفاً دوباره تلاش کنید.');
@@ -25159,27 +25197,23 @@ Example:
                                 if (criticalRetriedDirectGaps.length > 0) {
                                     try {
                                         console.warn(`[fetchFullAnalysis] Triggering SECOND retry for term "${term}".`, {
-                                        stillMissingGaps: criticalRetriedDirectGaps
-                                    });
-                                        const secondRetryPrompt = `${combinedPrompt}\n\nFINAL VALIDATION (SECOND PASS): The JSON below still has these specific gaps:\n- ${criticalRetriedDirectGaps.join('\n- ')}\nRegenerate the COMPLETE JSON again, keeping everything else the same, but this time fix every one of these gaps exactly as described. Do not omit any of them.\n\nPREVIOUS JSON:\n${JSON.stringify(directData)}`;
-                                        const secondRetryData = await callGeminiAPI({ temperature: 0.2, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: secondRetryPrompt }] }], { signal: getSearchOperationSignal(opId) });
+                                            stillMissingGaps: criticalRetriedDirectGaps
+                                        });
+                                        const patchedDirect = await attemptTargetedSecondPassGapPatch({
+                                            currentData: directData,
+                                            term,
+                                            searchTerm,
+                                            matchTerm,
+                                            searchedPhrase,
+                                            criticalGaps: criticalRetriedDirectGaps,
+                                            previousGapCount: missingRetriedDirectExampleTerms.length,
+                                            userPrompt,
+                                            callConfig: directCallConfig
+                                        });
                                         if (!isSearchOperationAlive(opId)) return;
-                                        if (secondRetryData && secondRetryData.translation && secondRetryData.partOfSpeech) {
-                                            const missingAfterSecondRetry = findWordDataCompletenessGaps(secondRetryData, searchTerm);
-                                            if (
-                                                (aiDataIncludesSearchTerm(secondRetryData, matchTerm) || searchedPhrase) &&
-                                                missingAfterSecondRetry.length < missingRetriedDirectExampleTerms.length
-                                            ) {
-                                                directData = secondRetryData;
-                                                if (searchedPhrase) {
-                                                    directData.searchedTerm = directData.searchedTerm || matchTerm;
-                                                    directData.analysisOf = directData.analysisOf || matchTerm;
-                                                    directData.baseForm = directData.baseForm || matchTerm;
-                                                }
-                                                reportIncompleteExampleCoverage('direct-analysis', term, missingAfterSecondRetry);
-                                            } else {
-                                                reportIncompleteExampleCoverage('direct-analysis', term, missingRetriedDirectExampleTerms);
-                                            }
+                                        if (patchedDirect) {
+                                            directData = patchedDirect.data;
+                                            reportIncompleteExampleCoverage('direct-analysis', term, patchedDirect.remainingGaps);
                                         } else {
                                             reportIncompleteExampleCoverage('direct-analysis', term, missingRetriedDirectExampleTerms);
                                         }
@@ -25193,17 +25227,10 @@ Example:
                         }
 
                         const fixerConfig = { signal: getSearchOperationSignal(opId), intent: 'quick' };
-                        if (isSearchOperationAlive(opId)) directData = await attemptRootVerbVerification(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptDerivedMeaningAudit(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptMixedLanguageFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptDerivedSynonymsFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptTargetedGrammarPrepositionCollocationFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptTargetedAdverbialFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptTargetedPronunciationFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptTargetedNounFormsFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptTargetedExampleFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await attemptTargetedExplanationFocusFix(directData, term, fixerConfig);
-                        if (isSearchOperationAlive(opId)) directData = await verifyAndRetryTargetedFixes(directData, term, fixerConfig);
+                        directData = await runStandardWordFixerPipeline(directData, term, fixerConfig, {
+                            isAlive: () => isSearchOperationAlive(opId),
+                            runVerifyPass: true
+                        });
 
                         validateAndFixAiData(directData, searchTerm, learningLanguage);
                         if (searchedPhrase && isSearchOperationAlive(opId)) {
@@ -25399,23 +25426,14 @@ Example:
                     const analysisRetryConfig = (!baseRetryConfig.signal && opId)
                         ? { ...baseRetryConfig, signal: getSearchOperationSignal(opId) }
                         : baseRetryConfig;
-                    const promptTemplate = getLanguageScopedMasterPrompt(learningLanguage);
-                    const mainPrompt = promptTemplate.replace(/{term}/g, promptSearchTerm).replace(/{language}/g, learningLanguage).replace('{user_instructions}', consumeHomographHint(term));
-                    const combinedPrompt = `${mainPrompt}
-
-IMPORTANT: Also add a field "similarWords" to the SAME JSON response.
-Rules for similarWords:
-- Provide up to 5 other real ${learningLanguage} words with similar spelling but DIFFERENT meanings.
-- Output format MUST be: "Persian meaning: ${learningLanguage} word".
-- If no good matches, return an empty array.
-
-Example:
-"similarWords": ["معنی: word1", "معنی: word2"]`;
+                    const masterSystemInstruction = getMasterPromptSystemInstruction(learningLanguage);
+                    const userPrompt = buildMasterPromptUserMessage(learningLanguage, promptSearchTerm, consumeHomographHint(term));
+                    const analysisCallConfig = { ...analysisRetryConfig, systemInstruction: masterSystemInstruction };
 
                     analysisData = await callGeminiAPI(
                         { temperature: 0.5, response_mime_type: "application/json" },
-                        [{ role: "user", parts: [{ text: combinedPrompt }] }],
-                        analysisRetryConfig
+                        [{ role: "user", parts: [{ text: userPrompt }] }],
+                        analysisCallConfig
                     );
 
                     if (wasAbandoned(opId)) return;
@@ -25439,13 +25457,13 @@ Example:
                                 includesTerm: aiDataIncludesSearchTerm(analysisData, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-                            ? `${combinedPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
-                            : `${combinedPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalAnalysisGaps.join('; ') || 'none listed'}.`;
+                            ? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+                            : `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/inflection tables (not just in examples), OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalAnalysisGaps.join('; ') || 'none listed'}.`;
                         analysisData = await __callGeminiKeepFirstPass(
                             analysisData,
                             { temperature: 0.3, response_mime_type: "application/json" },
                             [{ role: "user", parts: [{ text: retryPrompt }] }],
-                            analysisRetryConfig
+                            analysisCallConfig
                         );
                         if (!analysisData || !analysisData.translation || !analysisData.partOfSpeech) {
                             throw new Error('پاسخ هوش مصنوعی کامل نیست. لطفاً دوباره تلاش کنید.');
@@ -25470,28 +25488,20 @@ Example:
                                     console.warn(`[fetchFullAnalysis] Triggering SECOND retry for term "${term}".`, {
                                         stillMissingGaps: criticalRetriedAnalysisGaps
                                     });
-                                        const secondRetryPrompt = `${combinedPrompt}\n\nFINAL VALIDATION (SECOND PASS): The JSON below still has these specific gaps:\n- ${criticalRetriedAnalysisGaps.join('\n- ')}\nRegenerate the COMPLETE JSON again, keeping everything else the same, but this time fix every one of these gaps exactly as described. Do not omit any of them.\n\nPREVIOUS JSON:\n${JSON.stringify(analysisData)}`;
-                                    const secondRetryData = await callGeminiAPI(
-                                        { temperature: 0.2, response_mime_type: "application/json" },
-                                        [{ role: "user", parts: [{ text: secondRetryPrompt }] }],
-                                        analysisRetryConfig
-                                    );
-                                    if (secondRetryData && secondRetryData.translation && secondRetryData.partOfSpeech) {
-                                        const missingAfterSecondRetry = findWordDataCompletenessGaps(secondRetryData, searchTerm);
-                                        if (
-                                            (aiDataIncludesSearchTerm(secondRetryData, matchTerm) || searchedPhrase) &&
-                                            missingAfterSecondRetry.length < missingRetriedAnalysisExampleTerms.length
-                                        ) {
-                                            analysisData = secondRetryData;
-                                            if (searchedPhrase) {
-                                                analysisData.searchedTerm = analysisData.searchedTerm || matchTerm;
-                                                analysisData.analysisOf = analysisData.analysisOf || matchTerm;
-                                                analysisData.baseForm = analysisData.baseForm || matchTerm;
-                                            }
-                                            reportIncompleteExampleCoverage('full-analysis', term, missingAfterSecondRetry);
-                                        } else {
-                                            reportIncompleteExampleCoverage('full-analysis', term, missingRetriedAnalysisExampleTerms);
-                                        }
+                                    const patchedAnalysis = await attemptTargetedSecondPassGapPatch({
+                                        currentData: analysisData,
+                                        term,
+                                        searchTerm,
+                                        matchTerm,
+                                        searchedPhrase,
+                                        criticalGaps: criticalRetriedAnalysisGaps,
+                                        previousGapCount: missingRetriedAnalysisExampleTerms.length,
+                                        userPrompt,
+                                        callConfig: analysisCallConfig
+                                    });
+                                    if (patchedAnalysis) {
+                                        analysisData = patchedAnalysis.data;
+                                        reportIncompleteExampleCoverage('full-analysis', term, patchedAnalysis.remainingGaps);
                                     } else {
                                         reportIncompleteExampleCoverage('full-analysis', term, missingRetriedAnalysisExampleTerms);
                                     }
@@ -25505,17 +25515,9 @@ Example:
                     }
 
                     const fixerRetryConfig = { ...analysisRetryConfig, intent: analysisRetryConfig.intent || 'quick' };
-                    analysisData = await attemptRootVerbVerification(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptDerivedMeaningAudit(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptMixedLanguageFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptDerivedSynonymsFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptTargetedGrammarPrepositionCollocationFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptTargetedAdverbialFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptTargetedPronunciationFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptTargetedNounFormsFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptTargetedExampleFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await attemptTargetedExplanationFocusFix(analysisData, searchTerm, fixerRetryConfig);
-                    analysisData = await verifyAndRetryTargetedFixes(analysisData, searchTerm, fixerRetryConfig);
+                    analysisData = await runStandardWordFixerPipeline(analysisData, searchTerm, fixerRetryConfig, {
+                        runVerifyPass: true
+                    });
 
                     // VALIDATION & CORRECTION
                     validateAndFixAiData(analysisData, searchTerm, learningLanguage);
@@ -31282,6 +31284,212 @@ Respond with ONLY a JSON object (no other text, no markdown fences):
         // چک می‌کنه، و اگه هنوز نقصِ تلفظ/صرفِ اسم/مثال باقی مونده باشه، همون fixerِ
         // مربوطه رو دقیقاً یک‌بارِ دیگه (نه بی‌نهایت، برای جلوگیری از حلقه/هزینه‌ی
         // زیاد) امتحان می‌کنه.
+        function cloneAiDataSafe(data) {
+            if (!data || typeof data !== 'object') return data;
+            try {
+                if (typeof structuredClone === 'function') return structuredClone(data);
+            } catch (e) {}
+            try {
+                return JSON.parse(JSON.stringify(data));
+            } catch (e) {
+                return { ...data };
+            }
+        }
+
+        function __mergeDisjointFixerFields(target, source, fields) {
+            if (!source || typeof source !== 'object' || !Array.isArray(fields)) return false;
+            let changed = false;
+            for (const f of fields) {
+                if (Object.prototype.hasOwnProperty.call(source, f)) {
+                    const prevJson = JSON.stringify(target[f]);
+                    const nextJson = JSON.stringify(source[f]);
+                    if (prevJson !== nextJson) {
+                        target[f] = source[f];
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        }
+
+        // Staged parallel fixer pipeline:
+        // Preserves 100% of data dependencies and quality guarantees while eliminating serial waterfalls:
+        // - Stage 1 (sequential): rootVerbVerification -> derivedMeaningAudit -> mixedLanguageFix
+        // - Stage 2 (parallel on cloned snapshots, strictly disjoint owned fields):
+        //     collocations+grammarNotes | derivedSynonyms | nounForms | adjectiveForms | explanation+definition
+        // - Stage 3 (parallel on cloned snapshots, downstream coverage after Stage 2):
+        //     pronunciation+phonetic+derivedPronunciations+nounForms+adjectiveForms | examples
+        // - Stage 4 (optional safety-net): verifyAndRetryTargetedFixes
+        async function runStandardWordFixerPipeline(data, term, retryConfig = {}, options = {}) {
+            if (!data || typeof data !== 'object') return data;
+            const isAlive = typeof options?.isAlive === 'function' ? options.isAlive : () => true;
+            const runVerifyPass = options?.runVerifyPass !== false;
+            const conditionalDerivedMeaningAudit = options?.conditionalDerivedMeaningAudit === true;
+            const safeCall = async (fn, inputData, cfg) => {
+                try {
+                    const res = await fn(inputData, term, cfg);
+                    return (res && typeof res === 'object') ? res : inputData;
+                } catch (e) {
+                    return inputData;
+                }
+            };
+
+            // Stage 1: Canonical foundation (sequential, order-dependent)
+            if (!isAlive()) return data;
+            data = await safeCall(attemptRootVerbVerification, data, retryConfig);
+            if (!isAlive()) return data;
+            if (!conditionalDerivedMeaningAudit || (typeof __getDerivedMeaningAuditReason === 'function' && __getDerivedMeaningAuditReason(data))) {
+                data = await safeCall(attemptDerivedMeaningAudit, data, retryConfig);
+            }
+            if (!isAlive()) return data;
+            data = await safeCall(attemptMixedLanguageFix, data, retryConfig);
+            if (!isAlive()) return data;
+
+            // Stage 2: Independent structural/content fixers in parallel (zero overlapping written fields)
+            const stage2Snapshot = cloneAiDataSafe(data);
+            const prepCfg = { ...(retryConfig || {}), _skipInternalFollowupFixes: true };
+            const [prepRes, synRes, nounRes, advRes, expRes] = await Promise.all([
+                safeCall(attemptTargetedGrammarPrepositionCollocationFix, cloneAiDataSafe(stage2Snapshot), prepCfg),
+                safeCall(attemptDerivedSynonymsFix, cloneAiDataSafe(stage2Snapshot), retryConfig),
+                safeCall(attemptTargetedNounFormsFix, cloneAiDataSafe(stage2Snapshot), retryConfig),
+                safeCall(attemptTargetedAdverbialFix, cloneAiDataSafe(stage2Snapshot), retryConfig),
+                safeCall(attemptTargetedExplanationFocusFix, cloneAiDataSafe(stage2Snapshot), retryConfig),
+            ]);
+            if (!isAlive()) return data;
+
+            const mergedStage2 = cloneAiDataSafe(data);
+            __mergeDisjointFixerFields(mergedStage2, prepRes, ['collocations', 'grammarNotes']);
+            __mergeDisjointFixerFields(mergedStage2, synRes, ['derivedSynonyms']);
+            __mergeDisjointFixerFields(mergedStage2, nounRes, ['nounForms']);
+            __mergeDisjointFixerFields(mergedStage2, advRes, ['adjectiveForms']);
+            __mergeDisjointFixerFields(mergedStage2, expRes, ['explanation', 'definition']);
+            data = mergedStage2;
+
+            // Stage 3: Downstream coverage fixers in parallel (cover any new collocations/forms from Stage 2)
+            const stage3Snapshot = cloneAiDataSafe(data);
+            const [pronRes, exRes] = await Promise.all([
+                safeCall(attemptTargetedPronunciationFix, cloneAiDataSafe(stage3Snapshot), retryConfig),
+                safeCall(attemptTargetedExampleFix, cloneAiDataSafe(stage3Snapshot), retryConfig),
+            ]);
+            if (!isAlive()) return data;
+
+            const mergedStage3 = cloneAiDataSafe(data);
+            __mergeDisjointFixerFields(mergedStage3, pronRes, ['pronunciation', 'phonetic', 'derivedPronunciations', 'nounForms', 'adjectiveForms']);
+            __mergeDisjointFixerFields(mergedStage3, exRes, ['examples']);
+            data = mergedStage3;
+
+            // Stage 4: Final completeness safety net
+            if (runVerifyPass && isAlive()) {
+                data = await safeCall(verifyAndRetryTargetedFixes, data, retryConfig);
+            }
+            return data;
+        }
+
+        function __mergeDeltaPatchIntoAiData(baseData, patchObj) {
+            if (!baseData || typeof baseData !== 'object' || !patchObj || typeof patchObj !== 'object' || Array.isArray(patchObj)) {
+                return null;
+            }
+            const merged = cloneAiDataSafe(baseData);
+            const arrayFields = new Set([
+                'examples', 'collocations', 'derivedPronunciations', 'nounForms',
+                'adjectiveForms', 'wordFamily', 'synonyms', 'antonyms',
+                'usageVariants', 'similarWords', 'derivedSynonyms'
+            ]);
+            const objectFields = new Set(['derivedFormsAnalysis', 'verbConjugations']);
+            const metaSkip = new Set(['usedModel', 'triedModels', 'fallbackFrom']);
+
+            for (const key of Object.keys(patchObj)) {
+                if (metaSkip.has(key)) continue;
+                const val = patchObj[key];
+                if (val === undefined) continue;
+
+                if (arrayFields.has(key) && Array.isArray(val)) {
+                    const existing = Array.isArray(merged[key]) ? merged[key] : [];
+                    if (val.length === 0 && existing.length > 0) {
+                        // Never wipe a non-empty array with an empty patch array
+                        continue;
+                    }
+                    // Always merge non-duplicate items onto existing entries so whether the AI
+                    // returns only newly added items or the full updated array, nothing valid is lost.
+                    const combined = [...existing];
+                    const seen = new Set(existing.map(item => JSON.stringify(item)));
+                    for (const item of val) {
+                        const sig = JSON.stringify(item);
+                        if (!seen.has(sig)) {
+                            seen.add(sig);
+                            combined.push(item);
+                        }
+                    }
+                    merged[key] = combined;
+                } else if (objectFields.has(key) && val && typeof val === 'object' && !Array.isArray(val)) {
+                    const existingObj = (merged[key] && typeof merged[key] === 'object' && !Array.isArray(merged[key])) ? merged[key] : {};
+                    merged[key] = { ...existingObj, ...val };
+                } else if (val !== null || merged[key] === undefined) {
+                    merged[key] = val;
+                }
+            }
+            return merged;
+        }
+
+        // Validated Second-Pass Retry:
+        // - If any critical gap requires a root/headword reversal (e.g. -hed noun reversal),
+        //   runs full regeneration (leveraging cached systemInstruction).
+        // - Otherwise runs a targeted delta-patch pass asking ONLY for the missing/updated fields,
+        //   merges them onto a clone of `currentData`, and ONLY accepts the result if it passes all
+        //   structural checks AND strictly reduces total completeness gaps.
+        async function attemptTargetedSecondPassGapPatch({
+            currentData,
+            term,
+            searchTerm,
+            matchTerm,
+            searchedPhrase,
+            criticalGaps,
+            previousGapCount,
+            userPrompt,
+            callConfig
+        }) {
+            if (!currentData || !Array.isArray(criticalGaps) || criticalGaps.length === 0) {
+                return null;
+            }
+            const needsStructuralRegen = criticalGaps.some((g) => /-hed|root|baseForm|analysisOf|searched term/i.test(String(g || '')));
+
+            let candidateData = null;
+            if (needsStructuralRegen) {
+                const fullRetryPrompt = `${userPrompt}\n\nFINAL VALIDATION (SECOND PASS): The JSON below still has these specific gaps:\n- ${criticalGaps.join('\n- ')}\nRegenerate the COMPLETE JSON again, keeping everything else the same, but this time fix every one of these gaps exactly as described. Do not omit any of them.\n\nPREVIOUS JSON:\n${JSON.stringify(currentData)}`;
+                const res = await callGeminiAPI(
+                    { temperature: 0.2, response_mime_type: "application/json" },
+                    [{ role: "user", parts: [{ text: fullRetryPrompt }] }],
+                    callConfig
+                );
+                if (res && typeof res === 'object') candidateData = res;
+            } else {
+                const patchPrompt = `${userPrompt}\n\nFINAL VALIDATION (TARGETED PATCH): The JSON below is already mostly complete, except for these specific gaps:\n- ${criticalGaps.join('\n- ')}\nReturn a JSON object containing ONLY the top-level fields that must be added or updated to fix EVERY gap listed above (do NOT repeat unchanged fields). For any array field you include, preserve existing valid entries or provide the complete fixed array.\n\nCURRENT JSON:\n${JSON.stringify(currentData)}`;
+                const patchRes = await callGeminiAPI(
+                    { temperature: 0.2, response_mime_type: "application/json" },
+                    [{ role: "user", parts: [{ text: patchPrompt }] }],
+                    callConfig
+                );
+                candidateData = __mergeDeltaPatchIntoAiData(currentData, patchRes);
+            }
+
+            if (!candidateData || !candidateData.translation || !candidateData.partOfSpeech) {
+                return null;
+            }
+            const missingAfter = findWordDataCompletenessGaps(candidateData, searchTerm);
+            if (
+                (aiDataIncludesSearchTerm(candidateData, matchTerm) || searchedPhrase) &&
+                missingAfter.length < previousGapCount
+            ) {
+                if (searchedPhrase) {
+                    candidateData.searchedTerm = candidateData.searchedTerm || matchTerm;
+                    candidateData.analysisOf = candidateData.analysisOf || matchTerm;
+                    candidateData.baseForm = candidateData.baseForm || matchTerm;
+                }
+                return { data: candidateData, remainingGaps: missingAfter };
+            }
+            return null;
+        }
+
         async function verifyAndRetryTargetedFixes(data, term, retryConfig = {}) {
             try {
                 if (!data || typeof data !== 'object') return data;
@@ -31291,21 +31499,37 @@ Respond with ONLY a JSON object (no other text, no markdown fences):
                 const pronunciationGapPattern = /missing (textual( persian)? pronunciation|ipa pronunciation)/i;
                 const nounFormGapPattern = /incomplete noun form table for derived noun/i;
                 const exampleGapPattern = /missing.*example|dedicated example sentence/i;
+                const adverbialGapPattern = /missing adverbial-form row|missing independent adverbial meaning/i;
 
-                if (gaps.some((g) => /missing adverbial-form row|missing independent adverbial meaning/i.test(String(g || '')))) {
-                    data = await attemptTargetedAdverbialFix(data, term, retryConfig);
+                // Pass A: adverbial + nounForm gaps (disjoint fields -> safe in parallel)
+                const needAdv = gaps.some((g) => adverbialGapPattern.test(String(g || '')));
+                const needNoun = gaps.some((g) => nounFormGapPattern.test(String(g || '')));
+                if (needAdv || needNoun) {
+                    const snapA = cloneAiDataSafe(data);
+                    const [advRes, nounRes] = await Promise.all([
+                        needAdv ? attemptTargetedAdverbialFix(cloneAiDataSafe(snapA), term, retryConfig).catch(() => snapA) : Promise.resolve(null),
+                        needNoun ? attemptTargetedNounFormsFix(cloneAiDataSafe(snapA), term, retryConfig).catch(() => snapA) : Promise.resolve(null),
+                    ]);
+                    const mergedA = cloneAiDataSafe(data);
+                    if (advRes) __mergeDisjointFixerFields(mergedA, advRes, ['adjectiveForms']);
+                    if (nounRes) __mergeDisjointFixerFields(mergedA, nounRes, ['nounForms']);
+                    data = mergedA;
                     gaps = findWordDataCompletenessGaps(normalizeWordAiData(data, term) || data, term);
                 }
-                if (gaps.some((g) => pronunciationGapPattern.test(String(g || '')))) {
-                    data = await attemptTargetedPronunciationFix(data, term, retryConfig);
-                }
-                gaps = findWordDataCompletenessGaps(normalizeWordAiData(data, term) || data, term);
-                if (gaps.some((g) => nounFormGapPattern.test(String(g || '')))) {
-                    data = await attemptTargetedNounFormsFix(data, term, retryConfig);
-                }
-                gaps = findWordDataCompletenessGaps(normalizeWordAiData(data, term) || data, term);
-                if (gaps.some((g) => exampleGapPattern.test(String(g || '')))) {
-                    data = await attemptTargetedExampleFix(data, term, retryConfig);
+
+                // Pass B: pronunciation + example gaps (disjoint fields -> safe in parallel)
+                const needPron = gaps.some((g) => pronunciationGapPattern.test(String(g || '')));
+                const needEx = gaps.some((g) => exampleGapPattern.test(String(g || '')));
+                if (needPron || needEx) {
+                    const snapB = cloneAiDataSafe(data);
+                    const [pronRes, exRes] = await Promise.all([
+                        needPron ? attemptTargetedPronunciationFix(cloneAiDataSafe(snapB), term, retryConfig).catch(() => snapB) : Promise.resolve(null),
+                        needEx ? attemptTargetedExampleFix(cloneAiDataSafe(snapB), term, retryConfig).catch(() => snapB) : Promise.resolve(null),
+                    ]);
+                    const mergedB = cloneAiDataSafe(data);
+                    if (pronRes) __mergeDisjointFixerFields(mergedB, pronRes, ['pronunciation', 'phonetic', 'derivedPronunciations', 'nounForms', 'adjectiveForms']);
+                    if (exRes) __mergeDisjointFixerFields(mergedB, exRes, ['examples']);
+                    data = mergedB;
                 }
 
                 return data;
@@ -31685,10 +31909,12 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     data = { ...data, collocations: newCollocations };
                 }
 
-                data = await attemptTargetedAdverbialFix(data, term, retryConfig);
-                data = await attemptTargetedPronunciationFix(data, term, retryConfig);
-                data = await attemptTargetedNounFormsFix(data, term, retryConfig);
-                data = await attemptTargetedExampleFix(data, term, retryConfig);
+                if (!retryConfig?._skipInternalFollowupFixes) {
+                    data = await attemptTargetedAdverbialFix(data, term, retryConfig);
+                    data = await attemptTargetedPronunciationFix(data, term, retryConfig);
+                    data = await attemptTargetedNounFormsFix(data, term, retryConfig);
+                    data = await attemptTargetedExampleFix(data, term, retryConfig);
+                }
 
                 return data;
             } catch (e) {
@@ -37071,20 +37297,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			}
 
 			if (!data) {
-				const promptTemplate = getLanguageScopedMasterPrompt(learningLanguage);
-				const mainPrompt = promptTemplate.replace(/{term}/g, promptSearchTerm).replace(/{language}/g, learningLanguage).replace('{user_instructions}', consumeHomographHint(term));
-				const combinedPrompt = `${mainPrompt}
+				const masterSystemInstruction = getMasterPromptSystemInstruction(learningLanguage);
+				const userPrompt = buildMasterPromptUserMessage(learningLanguage, promptSearchTerm, consumeHomographHint(term));
+				const mainPromptCallConfig = { systemInstruction: masterSystemInstruction };
 
-IMPORTANT: Also add a field "similarWords" to the SAME JSON response.
-Rules for similarWords:
-- Provide up to 5 other real ${learningLanguage} words with similar spelling but DIFFERENT meanings.
-- Output format MUST be: "Persian meaning: ${learningLanguage} word".
-- If no good matches, return an empty array.
-
-Example:
-"similarWords": ["معنی: word1", "معنی: word2"]`;
-
-				data = await callGeminiAPI({ temperature: 0.5, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: combinedPrompt }] }]);
+				data = await callGeminiAPI({ temperature: 0.5, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: userPrompt }] }], mainPromptCallConfig);
 				if (!data || !data.translation || !data.partOfSpeech) {
 					throw new Error('پاسخ هوش مصنوعی کامل نیست. لطفاً دوباره تلاش کنید.');
 				}
@@ -37102,9 +37319,9 @@ Example:
                                 includesTerm: aiDataIncludesSearchTerm(data, matchTerm)
                             });
                             const retryPrompt = searchedPhrase
-						? `${combinedPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
-						: `${combinedPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/tables, OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalPromptGaps.join('; ') || 'none listed'}.`;
-					data = await __callGeminiKeepFirstPass(data, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }]);
+						? `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT preserve the exact searched multi-word term "${matchTerm}". Regenerate the entire JSON and ensure the exact term appears in the correct place for its category: full root/base for a real multi-word lexeme, usageVariants for a true Danish reflexive/separable special variant, OR searchedTerm plus at least one example/collocation for a base-verb + preposition construction.`
+						: `${userPrompt}\n\nFINAL VALIDATION: Your previous JSON did NOT include the searched term "${matchTerm}" inside root/derived/tables, OR other fields (like pronunciation) were incomplete. Regenerate the entire JSON and ensure every main or derived term AND every required preposition pattern has at least one example AND its own textual pronunciation. Other missing items: ${criticalPromptGaps.join('; ') || 'none listed'}.`;
+					data = await __callGeminiKeepFirstPass(data, { temperature: 0.3, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: retryPrompt }] }], mainPromptCallConfig);
 					if (!data || !data.translation || !data.partOfSpeech) {
 						throw new Error('پاسخ هوش مصنوعی کامل نیست. لطفاً دوباره تلاش کنید.');
 					}
@@ -37118,21 +37335,22 @@ Example:
                     if (criticalRetriedPromptGaps.length > 0) {
                         try {
                             console.warn(`[fetchFullAnalysis] Triggering SECOND retry for term "${term}".`, {
-                                        stillMissingGaps: criticalRetriedPromptGaps
-                                    });
-                                        const secondRetryPrompt = `${combinedPrompt}\n\nFINAL VALIDATION (SECOND PASS): The JSON below still has these specific gaps:\n- ${criticalRetriedPromptGaps.join('\n- ')}\nRegenerate the COMPLETE JSON again, keeping everything else the same, but this time fix every one of these gaps exactly as described. Do not omit any of them.\n\nPREVIOUS JSON:\n${JSON.stringify(data)}`;
-                            const secondRetryData = await callGeminiAPI({ temperature: 0.2, response_mime_type: "application/json" }, [{ role: "user", parts: [{ text: secondRetryPrompt }] }]);
-                            if (secondRetryData && secondRetryData.translation && secondRetryData.partOfSpeech) {
-                                const missingAfterSecondRetry = findWordDataCompletenessGaps(secondRetryData, searchTerm);
-                                if (
-                                    (aiDataIncludesSearchTerm(secondRetryData, matchTerm) || searchedPhrase) &&
-                                    missingAfterSecondRetry.length < missingRetriedPromptExampleTerms.length
-                                ) {
-                                    data = secondRetryData;
-                                    reportIncompleteExampleCoverage('main-prompt-analysis', term, missingAfterSecondRetry);
-                                } else {
-                                    reportIncompleteExampleCoverage('main-prompt-analysis', term, missingRetriedPromptExampleTerms);
-                                }
+                                stillMissingGaps: criticalRetriedPromptGaps
+                            });
+                            const patchedPromptData = await attemptTargetedSecondPassGapPatch({
+                                currentData: data,
+                                term,
+                                searchTerm,
+                                matchTerm,
+                                searchedPhrase,
+                                criticalGaps: criticalRetriedPromptGaps,
+                                previousGapCount: missingRetriedPromptExampleTerms.length,
+                                userPrompt,
+                                callConfig: mainPromptCallConfig
+                            });
+                            if (patchedPromptData) {
+                                data = patchedPromptData.data;
+                                reportIncompleteExampleCoverage('main-prompt-analysis', term, patchedPromptData.remainingGaps);
                             } else {
                                 reportIncompleteExampleCoverage('main-prompt-analysis', term, missingRetriedPromptExampleTerms);
                             }
@@ -37151,16 +37369,9 @@ Example:
 					}
 				}
 	const dataRetryConfig = { intent: 'quick' };
-	data = await attemptRootVerbVerification(data, term, dataRetryConfig);
-	data = await attemptDerivedMeaningAudit(data, term, dataRetryConfig);
-	data = await attemptMixedLanguageFix(data, term, dataRetryConfig);
-	data = await attemptDerivedSynonymsFix(data, term, dataRetryConfig);
-	data = await attemptTargetedGrammarPrepositionCollocationFix(data, term, dataRetryConfig);
-	data = await attemptTargetedAdverbialFix(data, term, dataRetryConfig);
-	data = await attemptTargetedPronunciationFix(data, term, dataRetryConfig);
-	data = await attemptTargetedNounFormsFix(data, term, dataRetryConfig);
-	data = await attemptTargetedExampleFix(data, term, dataRetryConfig);
-	data = await attemptTargetedExplanationFocusFix(data, term, dataRetryConfig);
+	data = await runStandardWordFixerPipeline(data, term, dataRetryConfig, {
+		runVerifyPass: false
+	});
 				validateAndFixAiData(data, searchTerm, learningLanguage);
 				if (searchedPhrase) {
 					data = await ensureSearchedPhraseCoverage(data, searchedPhrase, searchTerm, term, dataRetryConfig);
@@ -56342,18 +56553,10 @@ Every field must be filled with real linguistic data. If isValid is false, still
             }
 
             const fixerRetryConfig = { ...retryConfig, intent: retryConfig.intent || 'quick' };
-            let fixedAiData = workingAiData;
-            try { fixedAiData = await attemptRootVerbVerification(fixedAiData, term, fixerRetryConfig); } catch (e) {}
-            if (__getDerivedMeaningAuditReason(fixedAiData)) fixedAiData = await attemptDerivedMeaningAudit(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptMixedLanguageFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptDerivedSynonymsFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptTargetedGrammarPrepositionCollocationFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptTargetedAdverbialFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptTargetedPronunciationFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptTargetedNounFormsFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptTargetedExampleFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await attemptTargetedExplanationFocusFix(fixedAiData, term, fixerRetryConfig);
-            fixedAiData = await verifyAndRetryTargetedFixes(fixedAiData, term, fixerRetryConfig);
+            let fixedAiData = await runStandardWordFixerPipeline(workingAiData, term, fixerRetryConfig, {
+                conditionalDerivedMeaningAudit: true,
+                runVerifyPass: true
+            });
             if (confirmedSingleRoot) {
                 fixedAiData.isSingleRoot = true;
             }

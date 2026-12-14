@@ -522,7 +522,7 @@ function computeKeyScore(keyObj, targetModel = null) {
     return score;
 }
 
-function getOrderedKeys(keys, targetModel = null) {
+function getOrderedKeys(keys, targetModel = null, options = {}) {
     const scored = keys
         .map(k => ({ k, score: computeKeyScore(k, targetModel) }))
         .filter(x => Number.isFinite(x.score))
@@ -542,15 +542,38 @@ function getOrderedKeys(keys, targetModel = null) {
         else break;
     }
 
+    let ordered;
     if (topCount > 1) {
         const start = Math.abs(keySelectorMeta.rr || 0) % topCount;
         const rotatedTop = scored.slice(0, topCount);
         const rotated = rotatedTop.slice(start).concat(rotatedTop.slice(0, start));
-        const result = rotated.concat(scored.slice(topCount));
-        return result.map(x => x.k);
+        ordered = rotated.concat(scored.slice(topCount)).map(x => x.k);
+    } else {
+        ordered = scored.map(x => x.k);
     }
 
-    return scored.map(x => x.k);
+    // Sticky key affinity for cache-benefiting prompts (e.g. requests with a static systemInstruction):
+    // Gemini's Implicit Prefix Cache is scoped per API key / project and stays warm for ~5 minutes.
+    // Reusing the last healthy key when it is idle (not inFlight, no recent failures, no rate-limit cooldown)
+    // maximizes cache hit rate while still immediately falling back to other keys on concurrency, 429, or 503.
+    if (options?.preferStickyKey && ordered.length > 1) {
+        const stickyId = keySelectorMeta.lastSuccessStateId;
+        const stickyAge = nowMs() - (keySelectorMeta.lastSuccessAt || 0);
+        if (stickyId && stickyAge >= 0 && stickyAge <= 5 * 60 * 1000) {
+            const idx = ordered.findIndex(k => getKeyStateId(k) === stickyId);
+            if (idx > 0) {
+                const st = getKeyState(stickyId);
+                const cooldownRem = (st.cooldownUntil || 0) - nowMs();
+                const isIdleHealthy = !(st.inFlight > 0) && !(st.consecutiveFails > 0) && cooldownRem <= 2500;
+                if (isIdleHealthy) {
+                    const [stickyKey] = ordered.splice(idx, 1);
+                    ordered.unshift(stickyKey);
+                }
+            }
+        }
+    }
+
+    return ordered;
 }
 
 function classifyGeminiError(error) {
@@ -615,16 +638,25 @@ function acquireKeyLease(keyObj) {
     };
 }
 
-function markKeySuccess(keyObj) {
-    const state = getKeyState(getKeyStateId(keyObj));
+function markKeySuccess(keyObj, model = null) {
+    const stateId = getKeyStateId(keyObj);
+    const state = getKeyState(stateId);
+    const now = nowMs();
     state.consecutiveFails = 0;
     state.consecutive429 = 0;
     try { delete state.lastError; } catch {}
-    state.lastSuccessAt = nowMs();
-    state.cooldownUntil = nowMs() + 500;
+    state.lastSuccessAt = now;
+    state.cooldownUntil = now + 500;
     delete state.dailyQuotaExceeded;
 
     persistKeyRuntimeState();
+
+    if (stateId) {
+        keySelectorMeta.lastSuccessStateId = stateId;
+        keySelectorMeta.lastSuccessAt = now;
+        if (model) keySelectorMeta.lastSuccessModel = model;
+        persistKeySelectorMeta();
+    }
 }
 
 function markKeyFailure(keyObj, info) {
@@ -779,9 +811,181 @@ function extractTokenUsage(result) {
     const meta = result?.usageMetadata || {};
     const promptTokens = meta.promptTokenCount || 0;
     const candidatesTokens = meta.candidatesTokenCount || 0;
+    const cachedTokens = meta.cachedContentTokenCount || 0;
     const totalTokens = meta.totalTokenCount || (promptTokens + candidatesTokens);
     
-    return { promptTokens, candidatesTokens, totalTokens };
+    return { promptTokens, candidatesTokens, cachedTokens, totalTokens };
+}
+
+function normalizeSystemInstruction(raw) {
+    if (!raw) return null;
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        return trimmed ? { parts: [{ text: trimmed }] } : null;
+    }
+    if (typeof raw === 'object' && Array.isArray(raw.parts) && raw.parts.length > 0) {
+        return raw;
+    }
+    return null;
+}
+
+/**
+ * Read a Gemini SSE stream (`:streamGenerateContent?alt=sse`) with an idle-chunk timeout
+ * and a hard max-duration cap, assembling a standard GenerateContentResponse object.
+ * Keeps the connection alive as long as Google is actively streaming thinking/output chunks,
+ * while still aborting cleanly if the stream stalls or the caller cancels.
+ */
+async function readGeminiSSEStream(response, options = {}) {
+    const idleTimeoutMs = options.idleTimeoutMs || 35000;
+    const maxDurationMs = options.maxDurationMs || 180000;
+    const externalSignal = options.signal;
+    const abortController = options.abortController;
+
+    if (!response?.body || typeof response.body.getReader !== 'function') {
+        return await response.json();
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    const answerParts = [];
+    let lastFinishReason = null;
+    let lastUsageMetadata = null;
+    let lastPromptFeedback = null;
+    let buffer = '';
+    let timedOut = false;
+    let idleTimer = null;
+    let hardCapTimer = null;
+
+    const triggerTimeout = () => {
+        timedOut = true;
+        try { abortController?.abort(); } catch {}
+        try { reader.cancel().catch(() => {}); } catch {}
+    };
+
+    const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(triggerTimeout, idleTimeoutMs);
+    };
+
+    const onExternalAbort = () => {
+        try { abortController?.abort(); } catch {}
+        try { reader.cancel().catch(() => {}); } catch {}
+    };
+
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            onExternalAbort();
+            throw new DOMException('Aborted', 'AbortError');
+        }
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    hardCapTimer = setTimeout(triggerTimeout, maxDurationMs);
+    resetIdleTimer();
+
+    const processEventLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('data:')) return;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+
+        let parsed;
+        try {
+            parsed = JSON.parse(payload);
+        } catch {
+            return;
+        }
+
+        if (parsed?.error) {
+            const code = Number(parsed.error.code) || 500;
+            const msg = parsed.error.message || 'Stream error';
+            const err = new Error(code === 429 ? 'RATE_LIMIT_429' : `HTTP_${code}: ${msg}`);
+            err.status = code;
+            if (code === 429) err.quotaInfo = extractGoogleQuotaInfo(parsed);
+            throw err;
+        }
+
+        if (parsed?.usageMetadata) {
+            lastUsageMetadata = parsed.usageMetadata;
+        }
+        if (parsed?.promptFeedback) {
+            lastPromptFeedback = parsed.promptFeedback;
+        }
+
+        const candidate = parsed?.candidates?.[0];
+        if (candidate?.finishReason) {
+            lastFinishReason = candidate.finishReason;
+        }
+        const parts = candidate?.content?.parts;
+        if (Array.isArray(parts)) {
+            for (let i = 0; i < parts.length; i++) {
+                const p = parts[i];
+                if (p && !p.thought && typeof p.text === 'string' && p.text.length > 0) {
+                    answerParts.push(p.text);
+                }
+            }
+        }
+    };
+
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+                resetIdleTimer();
+                buffer += decoder.decode(value, { stream: true });
+                const lines = buffer.split(/\r?\n/);
+                buffer = lines.pop() || '';
+                for (let i = 0; i < lines.length; i++) {
+                    processEventLine(lines[i]);
+                }
+            }
+        }
+        // Flush any trailing decoded bytes and remaining line in buffer
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+            const remainingLines = buffer.split(/\r?\n/);
+            for (let i = 0; i < remainingLines.length; i++) {
+                processEventLine(remainingLines[i]);
+            }
+        }
+    } catch (error) {
+        if (timedOut) {
+            const err = new Error('TIMEOUT');
+            err.code = 'TIMEOUT';
+            throw err;
+        }
+        if (externalSignal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+        }
+        throw error;
+    } finally {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (hardCapTimer) clearTimeout(hardCapTimer);
+        if (externalSignal) {
+            try { externalSignal.removeEventListener('abort', onExternalAbort); } catch {}
+        }
+        try { reader.releaseLock(); } catch {}
+    }
+
+    if (timedOut) {
+        const err = new Error('TIMEOUT');
+        err.code = 'TIMEOUT';
+        throw err;
+    }
+
+    const assembledText = answerParts.join('');
+    return {
+        candidates: [{
+            content: {
+                role: 'model',
+                parts: assembledText ? [{ text: assembledText }] : []
+            },
+            finishReason: lastFinishReason || undefined
+        }],
+        usageMetadata: lastUsageMetadata || {},
+        promptFeedback: lastPromptFeedback || undefined
+    };
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1003,7 +1207,10 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
 
     const isQuick = intent === 'quick';
     const isForegroundRequest = customRetryConfig?.source !== 'auto-word-update';
-    const requestTimeout = customRetryConfig?.timeout || (isQuick ? 25000 : 55000);
+    const useStreaming = !isQuick && customRetryConfig?.stream !== false && typeof TextDecoder !== 'undefined';
+    // For streaming strong-mode requests, allow up to 75s for initial HTTP response headers / cold
+    // prefill, then keep the stream alive with a 35s idle-chunk timeout (up to 180s total).
+    const requestTimeout = customRetryConfig?.timeout || (isQuick ? 25000 : (useStreaming ? 75000 : 55000));
     const effectiveRetryConfig = {
         ...RETRY_CONFIG,
         timeout: requestTimeout,
@@ -1033,12 +1240,17 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
     let overloadAttempts = 0;
     const overloadModels = [];
 
+    const normalizedSystemInstruction = normalizeSystemInstruction(
+        customRetryConfig?.systemInstruction ?? generationConfig?.systemInstruction
+    );
+    const preferStickyKey = Boolean(normalizedSystemInstruction || customRetryConfig?.preferStickyKey);
+
     // Try each model
     for (let modelIdx = 0; modelIdx < modelsToTry.length; modelIdx++) {
         const model = modelsToTry[modelIdx];
         const hasFallbackModel = modelIdx < modelsToTry.length - 1;
         triedModels.push(model);
-        let keysToTry = getOrderedKeys(cachedGeminiKeys, model);
+        let keysToTry = getOrderedKeys(cachedGeminiKeys, model, { preferStickyKey });
 
         let transientFailCountForModel = 0;
         let timeoutCountForModel = 0;
@@ -1063,7 +1275,7 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                 if (customRetryConfig?.signal?.aborted) {
                     throw new DOMException('Aborted', 'AbortError');
                 }
-                keysToTry = getOrderedKeys(cachedGeminiKeys, model);
+                keysToTry = getOrderedKeys(cachedGeminiKeys, model, { preferStickyKey });
             }
         }
 
@@ -1102,9 +1314,13 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
             try {
                 const apiVersion = model.includes('-exp') ? 'v1alpha' : 'v1beta';
                 // کلید در هدر می‌رود (نه در آدرس) تا در لاگ کنسول/شبکه/تاریخچه‌ی مرورگر دیده نشود.
-                const endpoint = `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent`;
+                const endpoint = useStreaming
+                    ? `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:streamGenerateContent?alt=sse`
+                    : `https://generativelanguage.googleapis.com/${apiVersion}/models/${model}:generateContent`;
                 
                 let finalGenerationConfig = { ...generationConfig };
+                // Top-level systemInstruction is sent outside generationConfig per Gemini REST API spec
+                delete finalGenerationConfig.systemInstruction;
                 // طبق مستندات Google برای مدل‌های Gemini 3.x و 4.x باید temperature/topP/topK حذف شوند
                 // و از thinkingConfig.thinkingLevel برای کنترل عمق و زمان تفکر استفاده شود.
                 if (/^gemini-[34]/i.test(model)) {
@@ -1115,26 +1331,75 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                             // gemini-3.8-flash and gemini-4-* require low or higher (minimal causes 400).
                             const quickLevel = /^(gemini-3\.5-flash-lite|gemini-3\.6-flash)$/i.test(model) ? 'minimal' : 'low';
                             finalGenerationConfig.thinkingConfig = { thinkingLevel: quickLevel };
-                        } else if (/^gemini-4/i.test(model)) {
-                            // gemini-4-hydrogen defaults to high thinking; medium avoids timeouts on large JSON prompts
+                        } else if (customRetryConfig?.thinkingLevel) {
+                            const reqLevel = String(customRetryConfig.thinkingLevel).toLowerCase();
+                            const safeLevel = (reqLevel === 'minimal' && !/^(gemini-3\.5-flash-lite|gemini-3\.6-flash)$/i.test(model))
+                                ? 'low'
+                                : reqLevel;
+                            finalGenerationConfig.thinkingConfig = { thinkingLevel: safeLevel };
+                        } else if (/^gemini-3\.5-flash-lite$/i.test(model)) {
+                            // Lightweight fallback model: keep thinking low so it stays fast and avoids timeouts
+                            finalGenerationConfig.thinkingConfig = { thinkingLevel: 'low' };
+                        } else if (/^gemini-(4|3\.8|3\.6)/i.test(model)) {
+                            // gemini-4-* and gemini-3.8/3.6-flash default to high thinking; medium preserves
+                            // full rule-following quality while preventing 55s timeouts on large JSON prompts.
                             finalGenerationConfig.thinkingConfig = { thinkingLevel: 'medium' };
                         }
                     }
                 }
+                let effectiveHistory = history;
+                const requestPayload = { contents: effectiveHistory, generationConfig: finalGenerationConfig };
                 if (model.includes('thinking')) {
                     delete finalGenerationConfig.response_mime_type;
                     delete finalGenerationConfig.responseSchema;
-                    delete finalGenerationConfig.systemInstruction;
+                    if (normalizedSystemInstruction) {
+                        const sysText = normalizedSystemInstruction.parts.map(p => p?.text || '').filter(Boolean).join('\n\n');
+                        if (sysText && Array.isArray(history) && history.length > 0) {
+                            effectiveHistory = history.map((msg, idx) => {
+                                if (idx !== 0) return msg;
+                                const firstParts = Array.isArray(msg?.parts) ? msg.parts : [];
+                                return { ...msg, parts: [{ text: sysText }, ...firstParts] };
+                            });
+                            requestPayload.contents = effectiveHistory;
+                        }
+                    }
+                } else if (normalizedSystemInstruction) {
+                    requestPayload.systemInstruction = normalizedSystemInstruction;
                 }
 
-                const response = await fetchWithRetry(endpoint, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyObj.value },
-                    body: JSON.stringify({ contents: history, generationConfig: finalGenerationConfig }),
-                    signal: customRetryConfig?.signal
-                }, effectiveRetryConfig);
-                
-                const result = await response.json();
+                const streamAbortController = useStreaming ? new AbortController() : null;
+                let onStreamExternalAbort = null;
+                if (streamAbortController && customRetryConfig?.signal) {
+                    onStreamExternalAbort = () => streamAbortController.abort();
+                    if (customRetryConfig.signal.aborted) {
+                        streamAbortController.abort();
+                    } else {
+                        customRetryConfig.signal.addEventListener('abort', onStreamExternalAbort, { once: true });
+                    }
+                }
+
+                let result;
+                try {
+                    const response = await fetchWithRetry(endpoint, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': keyObj.value },
+                        body: JSON.stringify(requestPayload),
+                        signal: streamAbortController ? streamAbortController.signal : customRetryConfig?.signal
+                    }, effectiveRetryConfig);
+
+                    result = useStreaming
+                        ? await readGeminiSSEStream(response, {
+                            idleTimeoutMs: customRetryConfig?.idleTimeoutMs || 35000,
+                            maxDurationMs: customRetryConfig?.maxDurationMs || 180000,
+                            signal: customRetryConfig?.signal,
+                            abortController: streamAbortController
+                        })
+                        : await response.json();
+                } finally {
+                    if (onStreamExternalAbort && customRetryConfig?.signal) {
+                        try { customRetryConfig.signal.removeEventListener('abort', onStreamExternalAbort); } catch {}
+                    }
+                }
                 const text = extractResponseText(result);
                 
                 if (text) {
@@ -1188,7 +1453,7 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                     // Log success and token usage ONLY after response/JSON validation succeeds
                     const usage = extractTokenUsage(result);
                     window.logApiKeyUsage?.(keyObj.id, true, usage, { statusCode: 200 });
-                    markKeySuccess(keyObj);
+                    markKeySuccess(keyObj, model);
                     try {
                         const ms = getModelState(model);
                         ms.failCount = 0;
@@ -1196,7 +1461,8 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                         persistModelRuntimeState();
                     } catch {}
                     releaseLease();
-                    console.log(`✅ ${model} | Key: ${keyObj.id} | Tokens: ${usage.totalTokens}`);
+                    const cacheTag = usage.cachedTokens > 0 ? ` | Cached: ${usage.cachedTokens}` : '';
+                    console.log(`✅ ${model} | Key: ${keyObj.id} | Tokens: ${usage.totalTokens}${cacheTag}`);
 
                     if (parsedJson && typeof parsedJson === 'object') {
                         parsedJson.usedModel = model;
@@ -1249,8 +1515,11 @@ async function callGeminiAPIWithRetry(generationConfig, history = [], customRetr
                 }
                 if (info.type === 'server') {
                     transientFailCountForModel++;
+                    // When another fallback model is available, fail over immediately on 503 (Google capacity
+                    // overload) instead of sleeping and retrying the same overloaded model. Keep multi-attempt
+                    // backoff only when no fallback model remains (last model or user-pinned single model).
                     const maxAttempts = __is503
-                        ? (hasFallbackModel ? 2 : (isForegroundRequest ? 3 : 2))
+                        ? (hasFallbackModel ? 1 : (isForegroundRequest ? 3 : 2))
                         : 1;
                     if (__is503 && transientFailCountForModel < maxAttempts) {
                         const backoff = hasFallbackModel

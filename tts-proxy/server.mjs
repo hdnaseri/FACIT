@@ -252,14 +252,14 @@ const MAX_JSON_BODY_BYTES = 16 * 1024;
 let ttsActive = 0;
 let ttsLastStartAt = 0;
 const ttsWaiters = [];
-function acquireTtsSlot(req = null) {
+function acquireTtsSlot(res = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const waiter = {
       start() {
         if (settled) return;
         settled = true;
-        if (req && onAbort) req.off("close", onAbort);
+        if (res && onAbort) res.off("close", onAbort);
         const wait = Math.max(0, ttsLastStartAt + TTS_MIN_GAP_MS - Date.now());
         ttsActive++;
         ttsLastStartAt = Date.now() + wait;
@@ -267,7 +267,7 @@ function acquireTtsSlot(req = null) {
       },
     };
     const onAbort = () => {
-      if (settled) return;
+      if (settled || (res && res.writableEnded)) return;
       settled = true;
       const idx = ttsWaiters.indexOf(waiter);
       if (idx !== -1) ttsWaiters.splice(idx, 1);
@@ -285,7 +285,7 @@ function acquireTtsSlot(req = null) {
       reject(err);
       return;
     }
-    if (req) req.once("close", onAbort);
+    if (res) res.once("close", onAbort);
     ttsWaiters.push(waiter);
   });
 }
@@ -295,8 +295,8 @@ function releaseTtsSlot() {
   if (next) next.start();
 }
 
-async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS, req = null) {
-  await acquireTtsSlot(req);
+async function synthesizeWithRetry(speakText, voiceName, attempts = TTS_MAX_ATTEMPTS, res = null) {
+  await acquireTtsSlot(res);
   try {
     return await synthesizeWithRetryInner(speakText, voiceName, attempts);
   } finally {
@@ -429,8 +429,10 @@ async function handleGeneratePronunciationAudio(req, res, queryParams = {}) {
   }
 
   try {
-    const result = await synthesizeWithRetry(speakText, voiceConfig.name, TTS_MAX_ATTEMPTS, req);
-    if (res.writableEnded || req.destroyed) return;
+    const result = await synthesizeWithRetry(speakText, voiceConfig.name, TTS_MAX_ATTEMPTS, res);
+    // Note: in Node 18+, `req.destroyed` becomes true immediately after the POST body stream finishes.
+    // Check `res.writableEnded || res.destroyed` instead so valid POST responses are never dropped.
+    if (res.writableEnded || res.destroyed) return;
     applyCors(res);
     res.writeHead(200, {
       "Content-Type": "audio/mpeg",
@@ -486,7 +488,7 @@ const server = http.createServer(async (req, res) => {
         : HIGH_QUALITY_TTS_VOICES["da-DK"].name;
       const qText = String(url.searchParams.get("text") || "hej").trim().slice(0, 40) || "hej";
       try {
-        const r = await synthesizeWithRetry(qText, voiceName, TTS_MAX_ATTEMPTS, req);
+        const r = await synthesizeWithRetry(qText, voiceName, TTS_MAX_ATTEMPTS, res);
         sendJson(res, 200, { ok: true, voice: r.voice, usedFallback: r.usedFallback, bytes: r.buffer.length, ms: Date.now() - startedAt });
       } catch (error) {
         if (!res.headersSent) {
