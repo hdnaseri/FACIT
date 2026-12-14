@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.19"></script>
+    <script src="api-utils-v2.js?v=15.0.20"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.19';
+        const APP_VERSION = '15.0.20';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -33879,7 +33879,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 						{ key: 'imperative', label: 'امری' },
 						{ key: 'presentParticiple', label: 'صفت فاعلی' },
 						{ key: 'pastParticiple', label: 'اسم مفعول' },
-						{ key: 'presentPassive', label: 'مجهول (s-passiv)' },
+						{ key: 'presentPassive', label: 'مجهول' },
 						{ key: 'reflexiveVariant', label: 'فعل انعکاسی' }
 					].filter(r => r.show !== false);
 
@@ -34089,7 +34089,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 					if (verbConjugations.imperative) verbItems.push({ label: 'امری', value: verbConjugations.imperative });
 					if (verbConjugations.presentParticiple) verbItems.push({ label: 'صفت فاعلی', value: verbConjugations.presentParticiple, kind: 'presentParticiple' });
 					if (verbConjugations.pastParticiple) verbItems.push({ label: 'اسم مفعول', value: verbConjugations.pastParticiple, kind: 'pastParticiple' });
-					if (verbConjugations.presentPassive) verbItems.push({ label: 'مجهول (s-passiv)', value: verbConjugations.presentPassive, kind: 'presentPassive' });
+					if (verbConjugations.presentPassive) verbItems.push({ label: 'مجهول', value: verbConjugations.presentPassive, kind: 'presentPassive' });
                     const verbVariantItems = verbDerivedVariantEntries
                         .filter((entry) => String(entry?.sourceType || '').trim() !== 'verbPrepositionPatterns')
                         // BUGFIX: entries with type 'derived' are the synthetic "primary derived verb"
@@ -34251,7 +34251,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                                     }
                                 }
 
-								const isFitCandidate = item.kind === 'presentParticiple' || item.kind === 'pastParticiple' || item.kind === 'usageVariant';
+								const isFitCandidate = item.kind === 'presentParticiple' || item.kind === 'pastParticiple' || item.kind === 'presentPassive' || item.kind === 'usageVariant';
 								const isClickableRow = !!clickTermForRow;
 								let clickInfo;
 								if (isRootBaseVerbRow) {
