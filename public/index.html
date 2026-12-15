@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.27"></script>
+    <script src="api-utils-v2.js?v=15.0.28"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.27';
+        const APP_VERSION = '15.0.28';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -19996,6 +19996,98 @@ Conversation History:
             }
         });
         document.getElementById('logout-btn').addEventListener('click', () => { signOut(auth); mainApp.classList.add('hidden'); authScreen.classList.remove('hidden'); try { document.getElementById('bottom-nav')?.classList.add('hidden'); } catch (e) {} });
+        function __extractDocTimestampMs(data) {
+            try {
+                const ts = data?.updatedAt || data?.deletedAt || data?.createdAt || null;
+                if (!ts) return 0;
+                if (typeof ts.toMillis === 'function') return ts.toMillis();
+                if (typeof ts.seconds === 'number') return ts.seconds * 1000;
+                if (typeof ts === 'number') return ts;
+                const parsed = new Date(ts).getTime();
+                return Number.isFinite(parsed) ? parsed : 0;
+            } catch (e) {
+                return 0;
+            }
+        }
+
+        function __isFirestoreDocTombstone(data) {
+            return !!(data && (data._deleted === true || String(data.status || '').toLowerCase() === 'deleted'));
+        }
+
+        async function __getActiveCollectionCount(collectionRef, logPrefix = '[DeltaSync]') {
+            try {
+                const [countSnap, tombFlagSnap, tombStatusSnap] = await Promise.all([
+                    withIdbTimeout(getCountFromServer(collectionRef), 4000, null),
+                    withIdbTimeout(getCountFromServer(query(collectionRef, where('_deleted', '==', true))), 4000, null),
+                    withIdbTimeout(getCountFromServer(query(collectionRef, where('status', '==', 'deleted'))), 4000, null)
+                ]);
+                const rawCount = (countSnap && typeof countSnap.data === 'function' && typeof countSnap.data()?.count === 'number')
+                    ? countSnap.data().count
+                    : null;
+                if (rawCount === null) return { rawCount: null, tombstoneCount: 0, activeCount: null };
+                const tombFlagCount = (tombFlagSnap && typeof tombFlagSnap.data === 'function' && typeof tombFlagSnap.data()?.count === 'number')
+                    ? tombFlagSnap.data().count
+                    : 0;
+                const tombStatusCount = (tombStatusSnap && typeof tombStatusSnap.data === 'function' && typeof tombStatusSnap.data()?.count === 'number')
+                    ? tombStatusSnap.data().count
+                    : 0;
+                // Normally both fields are written together; Math.max also handles any legacy doc with only one field.
+                const tombstoneCount = Math.max(tombFlagCount, tombStatusCount);
+                return {
+                    rawCount,
+                    tombstoneCount,
+                    activeCount: Math.max(0, rawCount - tombstoneCount)
+                };
+            } catch (countErr) {
+                console.warn(`${logPrefix} getCountFromServer check failed (offline?):`, countErr?.message || countErr);
+                return { rawCount: null, tombstoneCount: 0, activeCount: null };
+            }
+        }
+
+        async function __cleanupStaleTombstoneDocs(collectionRef, existingDocs = null, logPrefix = '[DeltaSync]') {
+            try {
+                if (!collectionRef) return 0;
+                // Keep tombstones for 2 minutes (well past the 45s delayed delete & live-listener window)
+                // so open devices catch deletions via delta-sync; any older tombstone is an orphan left by
+                // a closed tab/reload and can be safely removed (offline devices still catch the deletion
+                // via activeCount !== localCount).
+                const STALE_TOMBSTONE_AGE_MS = 2 * 60 * 1000;
+                const now = Date.now();
+                let candidates = [];
+                if (Array.isArray(existingDocs)) {
+                    candidates = existingDocs.filter(d => d && typeof d.data === 'function' && __isFirestoreDocTombstone(d.data()));
+                } else {
+                    const seenIds = new Set();
+                    const [snapByFlag, snapByStatus] = await Promise.all([
+                        withIdbTimeout(getDocs(query(collectionRef, where('_deleted', '==', true), limit(50))), 5000, null),
+                        withIdbTimeout(getDocs(query(collectionRef, where('status', '==', 'deleted'), limit(50))), 5000, null)
+                    ]);
+                    for (const snap of [snapByFlag, snapByStatus]) {
+                        if (!snap || snap.empty) continue;
+                        for (const d of snap.docs) {
+                            if (seenIds.has(d.id)) continue;
+                            seenIds.add(d.id);
+                            if (__isFirestoreDocTombstone(d.data())) candidates.push(d);
+                        }
+                    }
+                }
+                const staleDocs = candidates.filter(d => {
+                    const tsMs = __extractDocTimestampMs(d.data());
+                    return tsMs === 0 || (now - tsMs) >= STALE_TOMBSTONE_AGE_MS;
+                });
+                if (staleDocs.length === 0) return 0;
+                const results = await Promise.allSettled(staleDocs.map(d => deleteDoc(d.ref)));
+                const deletedCount = results.filter(r => r.status === 'fulfilled').length;
+                if (deletedCount > 0) {
+                    console.log(`${logPrefix} 🧹 Cleaned up ${deletedCount} stale tombstone doc(s) from Firestore`);
+                }
+                return deletedCount;
+            } catch (e) {
+                console.warn(`${logPrefix} Stale tombstone cleanup skipped:`, e?.message || e);
+                return 0;
+            }
+        }
+
         // بهینه‌سازی مهم: listener با limit برای دیتاست بزرگ (10k+ کلمه)
         async function setupRealtimeListener() {
             try { if (wordsUnsubscribe) wordsUnsubscribe(); } catch (e) {}
@@ -20156,23 +20248,21 @@ Conversation History:
                     // لازمه» و در نتیجه هیچ‌وقت fetch کاملی انجام نمی‌داد — دقیقاً همون چیزی که باعث
                     // شد بانک شخصی کاربر برای همیشه ۰ کلمه بمونه (لاگ [DeltaSync] این رو تأیید کرد:
                     // «cache has 0 words» ولی مسیر دلتا انتخاب شده بود، نه fetch کامل).
-                    // 🚀 بررسی تطابق تعداد کل واژگان با سرور (تشخیص خودکار حذف یا اضافه شدن واژه‌ها در دستگاه‌های دیگر)
+                    // 🚀 بررسی تطابق تعداد کل واژگان فعال با سرور (با کسر اسناد tombstone تا سنگ‌قبرهای
+                    // باقی‌مانده از بستن تب ظرف ۴۵ ثانیه باعث full fetch تکراری در هر بار باز شدن اپ نشوند)
                     let needsFullFetch = false;
                     let serverTotalWords = null;
-                    try {
-                        const countSnap = await withIdbTimeout(getCountFromServer(wordsCollectionRef), 4000, null);
-                        if (countSnap && typeof countSnap.data === 'function') {
-                            const countData = countSnap.data();
-                            if (countData && typeof countData.count === 'number') {
-                                serverTotalWords = countData.count;
-                                if (localWordsCache.length > 0 && serverTotalWords !== localWordsCache.length) {
-                                    console.log(`[DeltaSync] Server/Local count mismatch: local=${localWordsCache.length}, server=${serverTotalWords}. Triggering full fetch.`);
-                                    needsFullFetch = true;
-                                }
+                    let serverTombstoneWords = 0;
+                    {
+                        const countInfo = await __getActiveCollectionCount(wordsCollectionRef, '[DeltaSync]');
+                        if (countInfo.activeCount !== null) {
+                            serverTotalWords = countInfo.activeCount;
+                            serverTombstoneWords = countInfo.tombstoneCount;
+                            if (localWordsCache.length > 0 && serverTotalWords !== localWordsCache.length) {
+                                console.log(`[DeltaSync] Server/Local count mismatch: local=${localWordsCache.length}, serverActive=${serverTotalWords} (raw=${countInfo.rawCount}, tombstones=${serverTombstoneWords}). Triggering full fetch.`);
+                                needsFullFetch = true;
                             }
                         }
-                    } catch (countErr) {
-                        console.warn('[DeltaSync] getCountFromServer check failed (offline?):', countErr?.message || countErr);
                     }
 
                     if (!needsFullFetch && lastSyncMs > 0 && localWordsCache.length > 0) {
@@ -20182,20 +20272,23 @@ Conversation History:
                         const deltaSnap = await getDocs(query(wordsCollectionRef, where('updatedAt', '>=', lastSyncDate)));
                         if (__authSessionSeq !== sessionAtStart || !currentUser) return;
                         if (!deltaSnap.empty) {
+                            let removedFromDelta = false;
                             for (const d of deltaSnap.docs) {
                                 const docData = { id: d.id, ...d.data({ serverTimestamps: 'estimate' }) };
+                                if (__isFirestoreDocTombstone(docData)) {
+                                    const delIdx = localWordsCache.findIndex(w => w && w.id === docData.id);
+                                    if (delIdx !== -1) {
+                                        localWordsCache.splice(delIdx, 1);
+                                        removedFromDelta = true;
+                                    }
+                                    continue;
+                                }
                                 const idx = localWordsCache.findIndex(w => w && w.id === docData.id);
                                 if (idx !== -1) localWordsCache[idx] = docData;
                                 else localWordsCache.unshift(docData);
                                 try { updateSingleWordIndexes(docData); } catch (e) {}
                             }
-                            // حذف کلمات deleted از delta
-                            const deletedIds = deltaSnap.docs
-                                .filter(d => { const data = d.data(); return data._deleted === true || String(data.status || '').toLowerCase() === 'deleted'; })
-                                .map(d => d.id);
-                            if (deletedIds.length > 0) {
-                                localWordsCache = localWordsCache.filter(w => w && !deletedIds.includes(w.id));
-                            }
+                            if (removedFromDelta) { try { rebuildSearchIndexes(); } catch (e) {} }
                             try { invalidateWordUpdateDerivedCache(); } catch (e) {}
                             try { bumpDeckComputationVersion(); } catch (e) {}
                             _afterWordCacheUpdated();
@@ -20205,6 +20298,9 @@ Conversation History:
                             try { ensureWordUpdateRulesRescan(); } catch (e) {}
                             try { if (localStorage.getItem('facit_debug_dashboard') === '1') console.log('[DeltaSync] No changes since last sync'); } catch (e) {}
                         }
+                        if (serverTombstoneWords > 0) {
+                            __cleanupStaleTombstoneDocs(wordsCollectionRef, null, '[DeltaSync]').catch(() => {});
+                        }
                     } else {
                         // اولین بار یا عدم تطابق تعداد با سرور: full fetch بدون limit
                         try { if (localStorage.getItem('facit_debug_dashboard') === '1') console.log('[DeltaSync] Full fetch triggered — serverCount:', serverTotalWords, 'localCount:', localWordsCache.length); } catch (e) {}
@@ -20212,6 +20308,7 @@ Conversation History:
                         if (__authSessionSeq !== sessionAtStart || !currentUser) return;
                         const changed = _applyWordChanges(null, true, fullSnap.docs, { serverConfirmedEmpty: serverTotalWords === 0 });
                         if (changed) _afterWordCacheUpdated();
+                        __cleanupStaleTombstoneDocs(wordsCollectionRef, fullSnap.docs, '[DeltaSync]').catch(() => {});
                     }
                 } catch (e) {
                     // sync fail شد (آفلاین?) — IDB cache کافیه، بدون crash ادامه بده
@@ -20800,23 +20897,20 @@ Conversation History:
 
                     if (__authSessionSeq !== sessionAtStart || !currentUser || !notesCollectionRef) return;
 
-                    // 🚀 بررسی تطابق تعداد یادداشت‌ها با سرور برای تشخیص حذف/اضافه در دستگاه‌های دیگر
+                    // 🚀 بررسی تطابق تعداد یادداشت‌های فعال با سرور (با کسر اسناد tombstone)
                     let needsFullFetch = false;
                     let serverTotalNotes = null;
-                    try {
-                        const countSnap = await withIdbTimeout(getCountFromServer(notesCollectionRef), 4000, null);
-                        if (countSnap && typeof countSnap.data === 'function') {
-                            const countData = countSnap.data();
-                            if (countData && typeof countData.count === 'number') {
-                                serverTotalNotes = countData.count;
-                                if (localNotesCache.length > 0 && serverTotalNotes !== localNotesCache.length) {
-                                    console.log(`[DeltaSync/Notes] Server/Local count mismatch: local=${localNotesCache.length}, server=${serverTotalNotes}. Triggering full fetch.`);
-                                    needsFullFetch = true;
-                                }
+                    let serverTombstoneNotes = 0;
+                    {
+                        const countInfo = await __getActiveCollectionCount(notesCollectionRef, '[DeltaSync/Notes]');
+                        if (countInfo.activeCount !== null) {
+                            serverTotalNotes = countInfo.activeCount;
+                            serverTombstoneNotes = countInfo.tombstoneCount;
+                            if (localNotesCache.length > 0 && serverTotalNotes !== localNotesCache.length) {
+                                console.log(`[DeltaSync/Notes] Server/Local count mismatch: local=${localNotesCache.length}, serverActive=${serverTotalNotes} (raw=${countInfo.rawCount}, tombstones=${serverTombstoneNotes}). Triggering full fetch.`);
+                                needsFullFetch = true;
                             }
                         }
-                    } catch (countErr) {
-                        console.warn('[DeltaSync/Notes] getCountFromServer check failed (offline?):', countErr?.message || countErr);
                     }
 
                     if (!needsFullFetch && lastSyncMs > 0 && localNotesCache.length > 0) {
@@ -20827,18 +20921,19 @@ Conversation History:
                         if (!deltaSnap.empty) {
                             const deltaData = deltaSnap.docs.map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }));
                             for (const note of deltaData) {
+                                if (__isFirestoreDocTombstone(note)) {
+                                    const delIdx = localNotesCache.findIndex(n => n && n.id === note.id);
+                                    if (delIdx !== -1) localNotesCache.splice(delIdx, 1);
+                                    continue;
+                                }
                                 const idx = localNotesCache.findIndex(n => n && n.id === note.id);
                                 if (idx !== -1) localNotesCache[idx] = note;
                                 else localNotesCache.unshift(note);
                             }
-                            // حذف notes با status deleted
-                            const deletedNoteIds = deltaSnap.docs
-                                .filter(d => { const data = d.data(); return data._deleted === true || String(data.status || '').toLowerCase() === 'deleted'; })
-                                .map(d => d.id);
-                            if (deletedNoteIds.length > 0) {
-                                localNotesCache = localNotesCache.filter(n => n && !deletedNoteIds.includes(n.id));
-                            }
                             _afterNotesCacheUpdated();
+                        }
+                        if (serverTombstoneNotes > 0) {
+                            __cleanupStaleTombstoneDocs(notesCollectionRef, null, '[DeltaSync/Notes]').catch(() => {});
                         }
                         // اگه تغییری نبود — IDB cache کافیه، کاری نکن
                     } else {
@@ -20849,6 +20944,7 @@ Conversation History:
                             .map(d => ({ id: d.id, ...d.data({ serverTimestamps: 'estimate' }) }))
                             .filter(n => !n._deleted && String(n.status || '').toLowerCase() !== 'deleted');
                         _afterNotesCacheUpdated();
+                        __cleanupStaleTombstoneDocs(notesCollectionRef, fullSnap.docs, '[DeltaSync/Notes]').catch(() => {});
                     }
                 } catch (e) {
                     // آفلاین یا خطا — IDB cache کافیه
@@ -21315,6 +21411,9 @@ Conversation History:
                             const tb = b.createdAt?.toMillis ? b.createdAt.toMillis() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
                             return tb - ta;
                         });
+                    if (snapshot.docs.length > localWordsCache.length) {
+                        __cleanupStaleTombstoneDocs(wordsCollectionRef, snapshot.docs, '[ReloadCache]').catch(() => {});
+                    }
                     try {
                         // 🐛 bugfix (فیکسِ حرفِ تعریفِ «at» هرگز روی Firestore ذخیره نمی‌شد):
                         // migrateBadAtArticleTermsInWordsCache یک تابعِ async است، پس بدونِ
