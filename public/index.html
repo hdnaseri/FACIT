@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.1.1"></script>
+    <script src="api-utils-v2.js?v=15.1.2"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.1.1';
+        const APP_VERSION = '15.1.2';
         const GLOBAL_ADMIN_EMAIL = 'hdnaseri@gmail.com';
         function isGlobalAdminUser() {
             try {
@@ -3718,6 +3718,119 @@
                 return false;
             } catch (e) {
                 return true; // Treat malformed versions as outdated
+            }
+        }
+
+        const PROMPT_VERSION_INNER_STAMP_MIN = '7.18.1'; // از این نسخه به بعد همه‌ی تولیدهای واقعی AI فیلد aiData.promptVersion را می‌نویسند
+        const PROMPT_VERSION_10_LAUNCH_MS = Date.parse('2026-12-15T11:20:00Z'); // ۵ دقیقه پیش از انتشار نسخه‌ی 10.0.0
+
+        function __isValidSemverVersion(v) {
+            return /^\d+(?:\.\d+){0,2}$/.test(String(v || '').trim());
+        }
+
+        function __timestampToMillisSafe(t) {
+            if (!t) return 0;
+            if (typeof t === 'number') return Number.isFinite(t) ? t : 0;
+            if (t instanceof Date) return Number.isFinite(t.getTime()) ? t.getTime() : 0;
+            if (typeof t.toMillis === 'function') {
+                try { const m = t.toMillis(); return Number.isFinite(m) ? m : 0; } catch (e) { return 0; }
+            }
+            if (typeof t.seconds === 'number') return t.seconds * 1000;
+            const p = Date.parse(String(t));
+            return Number.isFinite(p) ? p : 0;
+        }
+
+        function __coreAiDataFingerprintForVersionCheck(ai) {
+            try {
+                if (!ai || typeof ai !== 'object') return '';
+                const normStr = (s) => String(s == null ? '' : s).trim().replace(/\s+/g, ' ');
+                const normArr = (a) => Array.isArray(a) ? a : [];
+                return JSON.stringify([
+                    normStr(ai.translation),
+                    normStr(ai.partOfSpeech),
+                    normStr(ai.explanation || ai.definition),
+                    normArr(ai.examples).map((e) => typeof e === 'string' ? normStr(e) : [normStr(e?.original || e?.example || e?.sentence), normStr(e?.translation)]),
+                    normArr(ai.nounForms).map((n) => [normStr(n?.indefiniteSingular || n?.word), normStr(n?.definiteSingular), normStr(n?.indefinitePlural), normStr(n?.meaning)]),
+                    normArr(ai.adjectiveForms).map((a) => [normStr(a?.common || a?.word), normStr(a?.neuter), normStr(a?.adverbial), normStr(a?.adverbialMeaning), normStr(a?.meaning)]),
+                    ai.verbConjugations || null,
+                    normArr(ai.wordFamily).map(normStr),
+                    normArr(ai.collocations).map(normStr),
+                    normArr(ai.synonyms).map(normStr),
+                    normArr(ai.antonyms).map(normStr)
+                ]);
+            } catch (e) {
+                return '';
+            }
+        }
+
+        function __areCoreAiDataIdenticalForVersionCheck(aiA, aiB) {
+            try {
+                if (!aiA || !aiB || typeof aiA !== 'object' || typeof aiB !== 'object') return false;
+                const normStr = (s) => String(s == null ? '' : s).replace(/\*+/g, '').trim().replace(/\s+/g, ' ').toLowerCase();
+                const trA = normStr(aiA.translation);
+                const trB = normStr(aiB.translation);
+                if (!trA || !trB || trA !== trB) return false;
+                const posA = normStr(aiA.partOfSpeech);
+                const posB = normStr(aiB.partOfSpeech);
+                if (posA && posB && posA !== posB) return false;
+
+                const exText = (e) => normStr(typeof e === 'string' ? e : (e?.original || e?.example || e?.sentence || ''));
+                const exListA = (Array.isArray(aiA.examples) ? aiA.examples : []).map(exText).filter(Boolean);
+                const exListB = (Array.isArray(aiB.examples) ? aiB.examples : []).map(exText).filter(Boolean);
+                const expA = normStr(aiA.explanation || aiA.definition);
+                const expB = normStr(aiB.explanation || aiB.definition);
+
+                // اگر هر دو توضیح دارند، متن توضیح (بعد از حذف ** و فاصله‌های اضافه) باید یکسان باشد
+                if (expA && expB && expA !== expB) return false;
+
+                // اگر هر دو مثال دارند، حداقل ۲ مثال (یا همه اگر کمتر از ۲ تا باشد) از یکی باید عیناً در دیگری باشد
+                if (exListA.length > 0 && exListB.length > 0) {
+                    const setB = new Set(exListB);
+                    let overlap = 0;
+                    for (const ex of exListA) {
+                        if (setB.has(ex)) overlap++;
+                    }
+                    const minNeeded = Math.min(2, exListA.length, exListB.length);
+                    if (overlap < minNeeded) return false;
+                } else if (!expA || !expB) {
+                    // اگر نه توضیح مشترک داریم و نه مثال مشترک، تطابق کامل کل فیلدها لازم است
+                    const fpA = __coreAiDataFingerprintForVersionCheck(aiA);
+                    const fpB = __coreAiDataFingerprintForVersionCheck(aiB);
+                    return Boolean(fpA && fpB && fpA === fpB);
+                }
+
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+
+        // مرجع واحد برای خواندن نسخه‌ی واقعیِ پرامپت یک واژه (محلی یا جامع):
+        // در نسخه‌های قبل از v15.1.1، هنگام افزودن واژه از بانک جامع، فقط فیلد ریشه‌ای
+        // `promptVersion` به اشتباه به آخرین PROMPT_VERSION ارتقا می‌یافت ولی `aiData.promptVersion`
+        // (که تنها هنگام تولید/بروزرسانی واقعی توسط AI نوشته می‌شود) دست‌نخورده روی نسخه‌ی
+        // واقعی باقی می‌ماند. بنابراین `aiData.promptVersion` همواره مرجع قطعی است.
+        function resolveAuthoritativePromptVersion(record, fallbackRootVersion = null) {
+            try {
+                const inner = String(record?.aiData?.promptVersion || '').trim();
+                if (__isValidSemverVersion(inner)) return inner;
+                const root = String(record?.promptVersion ?? fallbackRootVersion ?? '').trim();
+                if (__isValidSemverVersion(root)) {
+                    const isCompactItem = !!(record && record.__isCompactGlobalListItem);
+                    const hasAiObj = !!(record?.aiData && typeof record.aiData === 'object');
+                    if (!isCompactItem && hasAiObj) {
+                        if (typeof __isStubAiData === 'function' && __isStubAiData(record.aiData)) {
+                            return null;
+                        }
+                        if (typeof comparePromptVersionsAscending === 'function' && comparePromptVersionsAscending(root, PROMPT_VERSION_INNER_STAMP_MIN) >= 0) {
+                            return null;
+                        }
+                    }
+                    return root;
+                }
+                return null;
+            } catch (e) {
+                return null;
             }
         }
 
@@ -3808,7 +3921,7 @@
         function shouldUseGapOnlyFix(word) {
             try {
                 if (!word || word._deleted) return false;
-                const version = String(word.promptVersion || word.aiData?.promptVersion || '').trim();
+                const version = resolveAuthoritativePromptVersion(word) || '';
                 // نسخه‌های مجاز (>= MIN_SUPPORTED_PROMPT_VERSION) هم می‌توانند از رفع نقص
                 // استفاده کنند، نه فقط نسخه‌ی دقیقاً برابر با آخرین PROMPT_VERSION.
                 if (isVersionOutdated(version)) return false; // نسخه واقعاً پشتیبانی‌نشده است → دریافت کامل لازم است
@@ -5021,7 +5134,7 @@
         function getWordDefectsList(word) {
             if (!word || word._deleted) return [];
             const data = word.aiData || {};
-            const pVersion = String(word.promptVersion || data.promptVersion || '').trim();
+            const pVersion = resolveAuthoritativePromptVersion(word) || '';
 
             const cached = __wordDefectsListMemo.get(word);
             if (cached && cached.aiData === data && cached.version === pVersion) {
@@ -5244,7 +5357,7 @@
                     return { needsUpdate: false, score: -1, reasons: [], missingFields: [], version: '', effectiveTerm: '' };
                 }
                 const data = word.aiData || {};
-                const version = String(word.promptVersion || data.promptVersion || '').trim();
+                const version = resolveAuthoritativePromptVersion(word) || '';
                 const effectiveTerm = String(data.analysisOf || data.baseForm || word.originalTerm || '').trim();
                 const reasons = getWordDefectsList(word);
                 const needsUpdate = reasons.length > 0;
@@ -6728,7 +6841,7 @@ let __lastKnownWordUpdateDerivedResult = null;
         function isUsableCurrentWordRecord(word) {
             try {
                 if (!word || typeof word !== 'object' || !word.aiData) return false;
-                const promptVersion = String(word.promptVersion || word.aiData?.promptVersion || '').trim();
+                const promptVersion = resolveAuthoritativePromptVersion(word) || '';
                 if (promptVersion !== PROMPT_VERSION) return false;
                 return !isWordIncomplete({
                     ...word,
@@ -14407,16 +14520,20 @@ Conversation History:
                     if (extra[k] !== undefined) safeExtra[k] = __stripUndefinedDeep(extra[k]);
                 }
             }
-            const resolvedPromptVersion = String(safeAiData?.promptVersion || safeExtra?.promptVersion || '').trim();
+            const resolvedPromptVersion = resolveAuthoritativePromptVersion({
+                promptVersion: safeExtra?.promptVersion,
+                aiData: safeAiData
+            });
+            const { promptVersion: _ignoredExtraPromptVersion, ...safeExtraWithoutPv } = safeExtra;
             const __payload = {
+                ...safeExtraWithoutPv,
                 aiData: safeAiData,
                 originalTerm: safeOriginalTerm,
                 originalTermNormalized: normalizeText(safeOriginalTerm),
                 strippedOriginalTermNormalized: stripDanishArticles(safeOriginalTerm),
                 searchPrefixes: buildGlobalSearchPrefixes(safeOriginalTerm, safeAiData),
                 promptVersion: resolvedPromptVersion || null,
-                updatedAt: serverTimestamp(),
-                ...safeExtra
+                updatedAt: safeExtraWithoutPv.updatedAt || serverTimestamp()
             };
             // 🔗 لینک تلفظ‌ها داخل خودِ مدخل جامع (فقط اشاره‌گر: متن + هش + سطل؛ نه خودِ صدا تا بانک جامع سنگین نشود).
             // صدای هر اشاره‌گر در «بانک مشترک تلفظ» فایربیس است و کاربرانی که این مدخل را می‌افزایند، با همین لینک‌ها صدا را می‌گیرند.
@@ -14474,8 +14591,8 @@ Conversation History:
             if (__isStubAiData(nd)) reasons.push('مدخل اسکلتی/ناقص است و مجاز به بازنویسی بانک جامع نیست');
             const ed = existing && existing.aiData && typeof existing.aiData === 'object' ? existing.aiData : null;
             if (ed) {
-                const nv = txt(payload.promptVersion || nd.promptVersion);
-                const ev = txt(existing.promptVersion || ed.promptVersion);
+                const nv = resolveAuthoritativePromptVersion(payload) || '';
+                const ev = resolveAuthoritativePromptVersion(existing) || '';
                 if (nv && ev && comparePromptVersionsAscending(nv, ev) < 0) reasons.push(`نسخه‌ی ${nv} قدیمی‌تر از نسخه‌ی جامع (${ev}) است`);
                 const ee = cnt(ed.examples), ne = cnt(nd.examples);
                 if (ee >= 1 && ne === 0) reasons.push('همه‌ی مثال‌ها پاک شده‌اند');
@@ -14655,7 +14772,7 @@ Conversation History:
                 if (!termForGlobal) return 'no-op';
 
                 const globalWord = await getGlobalWordRecord(termForGlobal);
-                const localVersion = String(localWord.promptVersion || localWord.aiData?.promptVersion || '').trim();
+                const localVersion = resolveAuthoritativePromptVersion(localWord) || '';
 
                 if (!globalWord?.aiData) {
                     // هنوز مدخلی در بانک جامع وجود ندارد؛ نسخه‌ی کاربر را فوراً ارسال کن.
@@ -14663,7 +14780,7 @@ Conversation History:
                     return 'pushed-to-global';
                 }
 
-                const globalVersion = String(globalWord.promptVersion || globalWord.aiData?.promptVersion || '').trim();
+                const globalVersion = resolveAuthoritativePromptVersion(globalWord) || '';
                 const cmp = comparePromptVersionsAscending(localVersion, globalVersion);
 
                 if (cmp < 0) {
@@ -14687,7 +14804,50 @@ Conversation History:
                 }
 
                 if (cmp > 0) {
-                    // نسخه‌ی کاربر جدیدتر است → بانک جامع با آن بروزرسانی شود (جایگزینی کامل با قفل __globalWriteVerdict).
+                    // 🛡️ محافظت در برابر انتشارِ نسخه‌ی جعلیِ کپی‌شده از بانک جامع:
+                    // اگر محتوای اصلیِ aiDataیِ محلی دقیقاً یکسان با جامع است (یعنی محلی توسط AI با نسخه‌ی
+                    // جدیدتر بازتولید نشده و فقط نسخه‌ی آن در باگِ کپی قدیمی/v15.1.1 بالاتر خورده)، به‌جای
+                    // بازنویسیِ بانک جامع با نسخه‌ی جعلی، نسخه‌ی محلی (و در صورت نیاز rootِ مسموم جامع) را
+                    // به نسخه‌ی واقعیِ جامع برمی‌گردانیم.
+                    const sameCoreContent = localWord.aiData && globalWord.aiData && __areCoreAiDataIdenticalForVersionCheck(localWord.aiData, globalWord.aiData);
+                    const hasValidLocalInner = __isValidSemverVersion(localWord.aiData?.promptVersion);
+                    if (sameCoreContent || !hasValidLocalInner) {
+                        const trueVer = globalVersion || null;
+                        const healedAi = { ...(localWord.aiData || {}) };
+                        if (trueVer) healedAi.promptVersion = trueVer;
+                        else delete healedAi.promptVersion;
+                        const healedLocal = {
+                            ...localWord,
+                            aiData: healedAi,
+                            promptVersion: trueVer,
+                            needsUpdateTag: isWordIncomplete({ ...localWord, aiData: healedAi, promptVersion: trueVer })
+                        };
+                        syncWordIntoLocalCaches(healedLocal, { previousWord: localWord });
+                        try { scheduleSaveLocalCache(); } catch (e) {}
+                        try {
+                            const wordRef = doc(db, 'users', currentUser.uid, getWordsCollectionName(), localWord.id);
+                            await updateDoc(wordRef, {
+                                promptVersion: trueVer,
+                                'aiData.promptVersion': trueVer,
+                                needsUpdateTag: healedLocal.needsUpdateTag,
+                                updatedAt: serverTimestamp()
+                            });
+                        } catch (e) {}
+                        // اگر فیلد ریشه‌ای جامع هم مسموم بوده (مثلاً 10.0.0 روی aiDataی قدیمی)، همان‌جا اصلاحش کن
+                        try {
+                            if (globalWord.rawPromptVersion && globalWord.rawPromptVersion !== trueVer) {
+                                const globalCol = `global_words_${learningLanguage.toLowerCase()}`;
+                                const gDocId = globalWord.docId || buildGlobalWordDocId(globalWord.originalTerm || termForGlobal);
+                                if (gDocId) {
+                                    await updateDoc(doc(db, globalCol, gDocId), { promptVersion: trueVer });
+                                    try { globalWordRecordCache.clear(); } catch (e2) {}
+                                }
+                            }
+                        } catch (e) {}
+                        if (typeof options.onMerged === 'function') { try { options.onMerged(healedLocal); } catch (e) {} }
+                        return 'healed-version-from-global';
+                    }
+                    // نسخه‌ی کاربر واقعاً جدیدتر است → بانک جامع با آن بروزرسانی شود (جایگزینی کامل با قفل __globalWriteVerdict).
                     if (localWord.aiData) {
                         const tombs = [...__wordTombstoneSet(localWord, globalWord)];
                         pushWordToGlobalDb(termForGlobal, localWord.aiData, {
@@ -14698,6 +14858,37 @@ Conversation History:
                     }
                     return 'pushed-to-global';
                 }
+
+                // خودترمیمیِ آرامِ عدم‌انطباقِ فیلد ریشه‌ای با نسخه‌ی واقعی (بدون تغییر محتوای aiData)
+                try {
+                    const rawLocalRoot = String(localWord.promptVersion || '').trim();
+                    if (rawLocalRoot !== localVersion) {
+                        const trueVer = localVersion || null;
+                        const fixedLocal = {
+                            ...localWord,
+                            promptVersion: trueVer,
+                            needsUpdateTag: isWordIncomplete({ ...localWord, promptVersion: trueVer })
+                        };
+                        syncWordIntoLocalCaches(fixedLocal, { previousWord: localWord });
+                        try { scheduleSaveLocalCache(); } catch (e) {}
+                        try {
+                            const wordRef = doc(db, 'users', currentUser.uid, getWordsCollectionName(), localWord.id);
+                            await updateDoc(wordRef, {
+                                promptVersion: trueVer,
+                                needsUpdateTag: fixedLocal.needsUpdateTag,
+                                updatedAt: serverTimestamp()
+                            });
+                        } catch (e) {}
+                    }
+                    if (globalWord.rawPromptVersion && globalWord.rawPromptVersion !== (globalVersion || null)) {
+                        const globalCol = `global_words_${learningLanguage.toLowerCase()}`;
+                        const gDocId = globalWord.docId || buildGlobalWordDocId(globalWord.originalTerm || termForGlobal);
+                        if (gDocId) {
+                            await updateDoc(doc(db, globalCol, gDocId), { promptVersion: globalVersion || null });
+                            try { globalWordRecordCache.clear(); } catch (e2) {}
+                        }
+                    }
+                } catch (e) {}
 
                 // نسخه‌ها برابرند: ابتدا بررسی می‌کنیم آیا نسخه‌ی محلی کاربر جدیدتر (تعمیر/بازسازی‌شده) است یا خیر.
                 // اگر کاربر مدال را پس از آخرین آپدیتِ جامع بازسازی/پاکسازی کرده و داده‌اش از فیلترِ محافظتیِ
@@ -24420,6 +24611,7 @@ Rules:
                 }
 
                 let analysisData = null;
+                let analysisLoadedFromGlobalDb = false;
                 const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
 
                 if (!forceRefresh) {
@@ -24433,9 +24625,10 @@ Rules:
                         const validatedGlobalData = await getValidatedGlobalWordDocData(globalWordRef, searchTerm);
                         if (validatedGlobalData) {
                             const sanitizedGlobal = await persistSanitizedGlobalWordRecord(globalWordRef, validatedGlobalData, searchTerm);
-                            const globalPromptVersion = String(sanitizedGlobal?.promptVersion || sanitizedGlobal?.aiData?.promptVersion || '').trim();
+                            const globalPromptVersion = resolveAuthoritativePromptVersion(sanitizedGlobal) || '';
                             if (sanitizedGlobal && isUsableCurrentWordRecord(sanitizedGlobal)) {
                                 analysisData = sanitizedGlobal.aiData;
+                                analysisLoadedFromGlobalDb = true;
                                 if (!analysisData.promptVersion && globalPromptVersion) analysisData.promptVersion = globalPromptVersion;
                             }
                         }
@@ -24449,9 +24642,10 @@ Rules:
                                     const globalDoc = qSnap.docs[0];
                                     const sanitizedGlobal = await persistSanitizedGlobalWordRecord(globalDoc.ref, globalDoc.data() || {}, searchTerm);
                                     if (sanitizedGlobal && sanitizedGlobal.aiData && aiDataIncludesSearchTerm(sanitizedGlobal.aiData, v)) {
-                                        const globalPromptVersion = String(sanitizedGlobal?.promptVersion || sanitizedGlobal?.aiData?.promptVersion || '').trim();
+                                        const globalPromptVersion = resolveAuthoritativePromptVersion(sanitizedGlobal) || '';
                                         if (isUsableCurrentWordRecord(sanitizedGlobal)) {
                                             analysisData = sanitizedGlobal.aiData;
+                                            analysisLoadedFromGlobalDb = true;
                                             if (!analysisData.promptVersion && globalPromptVersion) analysisData.promptVersion = globalPromptVersion;
                                             break;
                                         }
@@ -24582,7 +24776,7 @@ Rules:
                             const aiBaseSnap = await getDoc(aiBaseRef);
                             if (aiBaseSnap.exists()) {
                                 const aiBaseData = aiBaseSnap.data();
-                                const globalPromptVersion = String(aiBaseData?.promptVersion || aiBaseData?.aiData?.promptVersion || '').trim();
+                                const globalPromptVersion = resolveAuthoritativePromptVersion(aiBaseData) || '';
                                 if (aiBaseData && aiBaseData.aiData && comparePromptVersionsAscending(PROMPT_VERSION, globalPromptVersion) >= 0) {
                                     // Keep the fresh AI data and only update the existing base-form doc/prefixes.
                                     const updatedPayload = buildGlobalWordPayload(aiBaseForm, analysisData, {
@@ -24629,7 +24823,7 @@ Rules:
                     if (isLatestSearchOperation(opId)) loader.classList.add('hidden');
                     showSearchResultModal(() => {
                         modal.classList.remove('hidden');
-                        renderTempWordView(term, analysisData, true); // جستجوی تازه با FACIT
+                        renderTempWordView(term, analysisData, true, { fromGlobalDb: analysisLoadedFromGlobalDb }); // جستجوی تازه با FACIT
                     });
                 }
 
@@ -26778,7 +26972,10 @@ CRITICAL — HOMOGRAPH DISAMBIGUATION: The user was shown multiple unrelated lex
             if (!sanitizedAiData || !sanitizedAiData.translation || !sanitizedAiData.partOfSpeech) {
                 return { record: null, changed: false };
             }
-            const promptVersion = String(rawData.promptVersion || sanitizedAiData.promptVersion || '').trim() || null;
+            const promptVersion = resolveAuthoritativePromptVersion({
+                promptVersion: rawData.promptVersion,
+                aiData: sanitizedAiData
+            });
             const record = {
                 ...rawData,
                 originalTerm,
@@ -32391,7 +32588,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 };
 
             // Check if word needs update (outdated prompt version or missing data)
-            const pVersion = String(wordData.promptVersion || wordData.aiData?.promptVersion || '').trim();
+            const pVersion = resolveAuthoritativePromptVersion(wordData) || '';
             const wordDefects = getWordDefectsList(wordData);
             const needsUpdate = wordDefects.length > 0;
 
@@ -35851,10 +36048,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				if (isVerbishWord({ originalTerm: termToSave, aiData: data }) || pos === 'عبارت فعلی' || pos === 'فعل عبارتی') termToSave = ensureVerbInfinitiveDisplay(termToSave);
 			} catch (e) {}
 
+            const displayPromptVersion = resolveAuthoritativePromptVersion({ aiData: data }) || PROMPT_VERSION;
             const combinedData = {
                 originalTerm: termToSave,
                 aiData: { ...data, searchedTerm: originalTerm, similarWords: data?.similarWords || similarData?.similarWords || [] },
-                promptVersion: PROMPT_VERSION
+                promptVersion: displayPromptVersion
             };
 
             let finalHtml = createWordDetailsHTML(combinedData, 'edit');
@@ -35876,7 +36074,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
             populateCategoryCheckboxes(aiResult.querySelector('#category-checkboxes'));
             preloadPronunciationAudio(termToSave, langCodeMap[learningLanguage], { delayMs: 80 });
 
-            document.getElementById('save-word-btn').addEventListener('click', () => saveWord(combinedData.aiData, termToSave));
+            document.getElementById('save-word-btn').addEventListener('click', () => saveWord(combinedData.aiData, termToSave, {
+                promptVersion: displayPromptVersion,
+                preserveSourcePromptVersion: !!data?._isFromGlobalDb,
+                fromGlobalDb: !!data?._isFromGlobalDb
+            }));
             bindPronunciationButtonWarmup(document.getElementById('speak-btn-dynamic'), termToSave, langCodeMap[learningLanguage]);
             attachModalPronunciationRing(document.getElementById('speak-btn-dynamic'), combinedData);
             document.getElementById('speak-btn-dynamic').addEventListener('click', function() {
@@ -36362,6 +36564,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			const promptSearchTerm = stripForceSearchPunctuation(searchTerm);
 
 			let data = null;
+			let dataLoadedFromGlobalDb = false;
 			const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
 			const safeDocId = searchTerm.toLowerCase().replace(/\//g, '-');
 
@@ -36374,9 +36577,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				const validatedGlobalData = await getValidatedGlobalWordDocData(globalWordRef, searchTerm);
 				if (validatedGlobalData) {
 					const sanitizedGlobal = await persistSanitizedGlobalWordRecord(globalWordRef, validatedGlobalData, searchTerm);
-					const globalPromptVersion = String(sanitizedGlobal?.promptVersion || sanitizedGlobal?.aiData?.promptVersion || '').trim();
+					const globalPromptVersion = resolveAuthoritativePromptVersion(sanitizedGlobal) || '';
 					if (sanitizedGlobal && isUsableCurrentWordRecord(sanitizedGlobal)) {
 						data = sanitizedGlobal.aiData;
+						dataLoadedFromGlobalDb = true;
 						if (!data.promptVersion && globalPromptVersion) data.promptVersion = globalPromptVersion;
 					}
 				}
@@ -36391,9 +36595,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             const globalDoc = qSnap.docs[0];
                             const sanitizedGlobal = await persistSanitizedGlobalWordRecord(globalDoc.ref, globalDoc.data() || {}, searchTerm);
                             if (sanitizedGlobal && sanitizedGlobal.aiData && aiDataIncludesSearchTerm(sanitizedGlobal.aiData, v)) {
-                                const globalPromptVersion = String(sanitizedGlobal?.promptVersion || sanitizedGlobal?.aiData?.promptVersion || '').trim();
+                                const globalPromptVersion = resolveAuthoritativePromptVersion(sanitizedGlobal) || '';
                                 if (isUsableCurrentWordRecord(sanitizedGlobal)) {
                                     data = sanitizedGlobal.aiData;
+                                    dataLoadedFromGlobalDb = true;
                                     if (!data.promptVersion && globalPromptVersion) data.promptVersion = globalPromptVersion;
                                     break;
                                 }
@@ -36496,7 +36701,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 						const aiBaseSnap = await getDoc(aiBaseRef);
 						if (aiBaseSnap.exists()) {
 							const aiBaseData = aiBaseSnap.data();
-							const globalPromptVersion = String(aiBaseData?.promptVersion || aiBaseData?.aiData?.promptVersion || '').trim();
+							const globalPromptVersion = resolveAuthoritativePromptVersion(aiBaseData) || '';
 							if (aiBaseData && aiBaseData.aiData && comparePromptVersionsAscending(PROMPT_VERSION, globalPromptVersion) >= 0) {
 								// Keep the fresh AI result and only sync the canonical base-form doc.
 								const updatedPayload = buildGlobalWordPayload(aiBaseForm, data, {
@@ -36526,6 +36731,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				}
 				delete data._isFromGlobalDb;
 			}
+			if (data && typeof data === 'object' && dataLoadedFromGlobalDb) {
+				try { Object.defineProperty(data, '__loadedFromGlobalDb', { value: true, enumerable: false, configurable: true }); } catch (e) {}
+			}
 			return data;
 		}
 		async function saveWordSilentlyToBank(aiData, termToSave, options = {}) {
@@ -36548,19 +36756,24 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			}
 
 			const preserveSourceVersion = !!(options && options.preserveSourcePromptVersion);
-			const explicitSourceVersion = String(options?.promptVersion || aiData?.promptVersion || '').trim();
+			const explicitSourceVersion = resolveAuthoritativePromptVersion({
+				promptVersion: options?.promptVersion,
+				aiData
+			}) || '';
 			const resolvedPromptVersion = preserveSourceVersion
 				? (explicitSourceVersion || null)
 				: (explicitSourceVersion || PROMPT_VERSION);
 
 			const now = new Date();
-            const safeAiData = sanitizeWordAiDataForStorage({
+            const rawSafeAiInput = {
                 ...(aiData || {}),
                 searchedTerm: String(aiData?.searchedTerm || termToSave || '').trim(),
                 userSearchTerm: String(aiData?.userSearchTerm || termToSave || '').trim(),
-                originalTerm: String(aiData?.originalTerm || termToSave || '').trim(),
-                promptVersion: resolvedPromptVersion
-            }, termToSave);
+                originalTerm: String(aiData?.originalTerm || termToSave || '').trim()
+            };
+            if (resolvedPromptVersion) rawSafeAiInput.promptVersion = resolvedPromptVersion;
+            else delete rawSafeAiInput.promptVersion;
+            const safeAiData = sanitizeWordAiDataForStorage(rawSafeAiInput, termToSave);
 			const newWordData = {
 				originalTerm: normalizedTermToSave,
 				userSearchTerm: normalizedTermToSave,
@@ -36665,7 +36878,12 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			} catch (e) {}
 
 			const aiData = await getMainPromptAnalysisForTerm(t);
-			const localWord = await saveWordSilentlyToBank(aiData, t);
+			const loadedFromGlobal = !!(aiData && aiData.__loadedFromGlobalDb);
+			const localWord = await saveWordSilentlyToBank(aiData, t, {
+				promptVersion: resolveAuthoritativePromptVersion({ aiData }),
+				preserveSourcePromptVersion: loadedFromGlobal,
+				fromGlobalDb: loadedFromGlobal
+			});
 			if (!localWord) return;
 			if (!modal.classList.contains('hidden')) {
 				modalHistoryStack.push(localWord.id);
@@ -36684,7 +36902,8 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			}
 		}
 
-        function renderTempWordView(term, data, isFreshSearch = false) {
+        function renderTempWordView(term, data, isFreshSearch = false, viewOptions = {}) {
+            const fromGlobalDb = !!(viewOptions && viewOptions.fromGlobalDb);
             // اگر جستجوی تازه با FACIT است → فقط "جزئیات واژه"
             // اگر از کش بارگذاری شده → "جزئیات واژه (ذخیره نشده)" برای آگاهی کاربر
             modalTitle.textContent = isFreshSearch ? 'جزئیات واژه' : 'جزئیات واژه (ذخیره نشده)';
@@ -36742,7 +36961,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
             const combinedData = {
                 originalTerm: cleanData.analysisOf || cleanData.baseForm || term,
                 aiData: { ...cleanData, searchedTerm: term },
-                promptVersion: String(cleanData.promptVersion || '').trim() || (isFreshSearch ? PROMPT_VERSION : null),
+                promptVersion: resolveAuthoritativePromptVersion({ aiData: cleanData }) || (isFreshSearch && !fromGlobalDb ? PROMPT_VERSION : null),
                 __openedWithTerm: String(term || '').trim()
             };
 			const termToSpeak = cleanData.analysisOf || cleanData.baseForm || term;
@@ -36819,7 +37038,8 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     try {
                         const saved = await saveWord(cleanData, termToSpeak, {
                             promptVersion: combinedData.promptVersion,
-                            preserveSourcePromptVersion: !isFreshSearch
+                            preserveSourcePromptVersion: !isFreshSearch || fromGlobalDb,
+                            fromGlobalDb
                         });
                         if (saved) {
                             modal.classList.add('hidden');
@@ -37079,13 +37299,15 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 return globalWordRecordCache.get(cacheKey);
             }
 
-            const toGlobalWordObject = (rawData, fallbackTerm = normalizedTerm) => {
+            const toGlobalWordObject = (rawData, fallbackTerm = normalizedTerm, docId = '') => {
                 const sanitized = sanitizeGlobalWordRecordPayload(rawData, fallbackTerm);
                 if (!sanitized.record) return null;
                 return {
+                    docId: String(docId || '').trim() || undefined,
                     originalTerm: sanitized.record.originalTerm,
                     aiData: sanitized.record.aiData,
                     promptVersion: sanitized.record.promptVersion,
+                    rawPromptVersion: String(rawData?.promptVersion || '').trim() || null,
                     pronunciationRefs: Array.isArray(rawData?.pronunciationRefs) ? rawData.pronunciationRefs : undefined
                 };
             };
@@ -37100,7 +37322,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 // searchPrefixes زیرش هم اینجا اجرا می‌شود.
                 const validatedByIdData = await getValidatedGlobalWordDocData(globalWordRef, normalizedTerm);
                 if (validatedByIdData) {
-                    const byIdWord = toGlobalWordObject(validatedByIdData, normalizedTerm);
+                    const byIdWord = toGlobalWordObject(validatedByIdData, normalizedTerm, safeDocId);
                     if (byIdWord) {
                         if (cacheKey) globalWordRecordCacheSet(cacheKey, byIdWord);
                         return byIdWord;
@@ -37127,7 +37349,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         const qSnap = await getDocs(q);
                         if (!qSnap.empty) {
                             const raw = qSnap.docs[0].data() || {};
-                            const byPrefixWord = toGlobalWordObject(raw, normalizedTerm);
+                            const byPrefixWord = toGlobalWordObject(raw, normalizedTerm, qSnap.docs[0].id);
                             if (byPrefixWord && doesGlobalWordRecordMatchAnyTerm(byPrefixWord, [normalizedTerm])) {
                                 if (cacheKey) globalWordRecordCacheSet(cacheKey, byPrefixWord);
                                 return byPrefixWord;
@@ -37186,19 +37408,17 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
         function mergeLocalWordWithGlobalWord(localWord, globalWord, searchedTerm = null) {
             if (!localWord) return localWord;
             if (!globalWord?.aiData) return localWord;
-            const localVer = String(localWord.promptVersion || localWord.aiData?.promptVersion || '').trim();
-            const globalVer = String(globalWord.promptVersion || globalWord.aiData?.promptVersion || '').trim();
+            const localVer = resolveAuthoritativePromptVersion(localWord) || '';
+            const globalVer = resolveAuthoritativePromptVersion(globalWord) || '';
             const globalIsNewer = Boolean(globalVer && (!localVer || comparePromptVersionsAscending(globalVer, localVer) > 0));
             let mergedAiData = mergeWordField(localWord.aiData || {}, globalWord.aiData || {}, globalIsNewer);
             mergedAiData = __applyWordTombstones(localWord, mergedAiData, globalWord);
-            // BUGFIX: use the NEWEST promptVersion between local and global so that a
-            // word synced with up-to-date global data is no longer permanently flagged as
-            // outdated just because the local copy had an old version string.
+            // از نسخه‌ی معتبر و واقعی (نه فیلد ریشه‌ایِ مسموم‌شده) بین محلی و جامع استفاده کن
             const mergedPromptVersion = (() => {
                 const candidates = [
-                    localWord.promptVersion,
-                    mergedAiData?.promptVersion,
-                    globalWord.promptVersion
+                    localVer,
+                    resolveAuthoritativePromptVersion({ aiData: mergedAiData }),
+                    globalVer
                 ].map(v => String(v || '').trim()).filter(Boolean);
                 if (candidates.length === 0) return null;
                 if (candidates.length === 1) return candidates[0];
@@ -37206,6 +37426,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     comparePromptVersionsAscending(cur, best) > 0 ? cur : best
                 );
             })();
+            if (mergedAiData && typeof mergedAiData === 'object') {
+                if (mergedPromptVersion) mergedAiData.promptVersion = mergedPromptVersion;
+                else delete mergedAiData.promptVersion;
+            }
             const merged = {
                 ...localWord,
                 originalTerm: String(localWord.originalTerm || globalWord.originalTerm || mergedAiData.analysisOf || mergedAiData.baseForm || '').trim(),
@@ -37233,7 +37457,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     const s = String(searchedTerm || '').trim();
                     const normalizedGlobalWord = {
                         ...globalWord,
-                        promptVersion: String(globalWord?.promptVersion || globalWord?.aiData?.promptVersion || '').trim() || null
+                        promptVersion: resolveAuthoritativePromptVersion(globalWord)
                     };
                     if (!s) return normalizedGlobalWord;
                     // مثل renderWordView: aiData.searchedTerm (که خط‌تیره/بنفش رویش
@@ -37297,7 +37521,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     saveGlobalBtn.disabled = true;
                     try {
                         const saved = await saveWord(globalWord.aiData, globalWord.originalTerm || termToSpeak || searchedTerm || '', {
-                            promptVersion: globalWord.promptVersion || globalWord.aiData?.promptVersion || null,
+                            promptVersion: resolveAuthoritativePromptVersion(globalWord),
                             preserveSourcePromptVersion: true,
                             fromGlobalDb: true
                         });
@@ -37452,7 +37676,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     saveTempSearchCache(recentTerm, {
                         ...globalWord.aiData,
                         searchedTerm: recentTerm,
-                        promptVersion: String(globalWord.promptVersion || globalWord.aiData?.promptVersion || '').trim() || null
+                        promptVersion: resolveAuthoritativePromptVersion(globalWord)
                     });
                 } catch (e) {}
             }
@@ -37558,7 +37782,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         __pAdd.disabled = true;
                         try {
                             await saveWordSilentlyToBank(word.aiData, __term, {
-                                promptVersion: word.promptVersion || word.aiData?.promptVersion || null,
+                                promptVersion: resolveAuthoritativePromptVersion(word),
                                 preserveSourcePromptVersion: true,
                                 fromGlobalDb: true
                             });
@@ -37614,7 +37838,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
         }
         async function __saveWordCore(data, termToSave, options = {}) {
             const preserveSourceVersion = !!(options && options.preserveSourcePromptVersion);
-            const explicitSourceVersion = String(options?.promptVersion || data?.promptVersion || '').trim();
+            const explicitSourceVersion = resolveAuthoritativePromptVersion({
+                promptVersion: options?.promptVersion,
+                aiData: data
+            }) || '';
             const resolvedPromptVersion = preserveSourceVersion
                 ? (explicitSourceVersion || null)
                 : (explicitSourceVersion || PROMPT_VERSION);
@@ -37828,11 +38055,14 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             } catch (e) {
                                 console.warn('[duplicate-word-save] post-merge gap fix failed:', e);
                             }
-                            const existingPromptVer = String(existingWord.promptVersion || existingWord.aiData?.promptVersion || '').trim() || null;
+                            const existingPromptVer = resolveAuthoritativePromptVersion(existingWord);
                             const mergedPromptVer = (existingPromptVer && resolvedPromptVersion)
                                 ? (comparePromptVersionsAscending(existingPromptVer, resolvedPromptVersion) >= 0 ? existingPromptVer : resolvedPromptVersion)
                                 : (resolvedPromptVersion || existingPromptVer || null);
-                            if (mergedAiData && typeof mergedAiData === 'object') mergedAiData.promptVersion = mergedPromptVer;
+                            if (mergedAiData && typeof mergedAiData === 'object') {
+                                if (mergedPromptVer) mergedAiData.promptVersion = mergedPromptVer;
+                                else delete mergedAiData.promptVersion;
+                            }
                             const tempUpdatedWord = { ...existingWord, aiData: mergedAiData, promptVersion: mergedPromptVer };
                             const incomplete = isWordIncomplete(tempUpdatedWord);
                             const updateData = {
@@ -37913,7 +38143,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         }
                     } else {
                         const now = new Date();
-                        if (data && typeof data === 'object') data.promptVersion = resolvedPromptVersion;
+                        if (data && typeof data === 'object') {
+                            if (resolvedPromptVersion) data.promptVersion = resolvedPromptVersion;
+                            else delete data.promptVersion;
+                        }
                         const newWordData = {
                             originalTerm: normalizedTermToSave,
                             userSearchTerm: safeSearchTerm || normalizedTermToSave,
@@ -50990,7 +51223,7 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
                 interval: 0, easeFactor: 2.5, repetitions: 0,
                 reverseLastReviewed: null, reverseNextReview: now.toISOString(), reverseInterval: 0, reverseEaseFactor: 2.5, reverseRepetitions: 0, reverseStatus: 'new',
                 status: 'new',
-                promptVersion: PROMPT_VERSION,
+                promptVersion: null,
                 needsUpdateTag: true
             };
             const ref = await addDoc(wordsCollectionRef, data);
@@ -52130,10 +52363,10 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
                     const term = String(w.originalTerm || w.aiData.analysisOf || w.aiData.baseForm || '').trim();
                     if (!term) { report.skipped++; continue; }
                     // نسخه‌ی پرامپت هرگز کاهش پیدا نمی‌کند: اگر جامع نسخه‌ی جدیدتری دارد همان حفظ می‌شود
-                    let ver = String(w.promptVersion || w.aiData.promptVersion || '').trim();
+                    let ver = resolveAuthoritativePromptVersion(w) || '';
                     try {
                         const g = await getGlobalWordRecord(term);
-                        const gv = String(g?.promptVersion || g?.aiData?.promptVersion || '').trim();
+                        const gv = resolveAuthoritativePromptVersion(g) || '';
                         if (gv && comparePromptVersionsAscending(ver, gv) < 0) ver = gv;
                     } catch (e) {}
                     const tombs = Array.isArray(w.removedDerivedTerms) ? w.removedDerivedTerms : [];
@@ -52291,7 +52524,11 @@ Respond with ONLY a JSON array (no markdown fences), one object per line in the 
                 } else {
                     const globalWord = await getGlobalWordRecord(lookupTerm);
                     if (!globalWord?.aiData) throw new Error('Word not found to attach phrase to');
-                    word = await saveWordSilentlyToBank(globalWord.aiData, globalWord.aiData.originalTerm || lookupTerm);
+                    word = await saveWordSilentlyToBank(globalWord.aiData, globalWord.aiData.originalTerm || lookupTerm, {
+                        promptVersion: resolveAuthoritativePromptVersion(globalWord),
+                        preserveSourcePromptVersion: true,
+                        fromGlobalDb: true
+                    });
                     effectiveWordId = word.id;
                 }
             }
@@ -54371,7 +54608,7 @@ Every field must be filled with real linguistic data. If isValid is false, still
             // needing an update — using the single unified source of truth getWordDefectsList.
             let diagnosticsHtml = '';
             try {
-                const thisPromptVersion = String(word.promptVersion || word.aiData?.promptVersion || '').trim();
+                const thisPromptVersion = resolveAuthoritativePromptVersion(word) || '';
                 const defects = getWordDefectsList(word);
                 const overallIncomplete = defects.length > 0;
                 const totalIssueCount = defects.length;
@@ -54603,7 +54840,7 @@ Every field must be filled with real linguistic data. If isValid is false, still
             // بالایی (مثل «عبارات رایج») بالاتر از دیدرس برود و انگار محو شده باشد.
             try { modalContent.scrollTop = 0; } catch (e) {}
             document.getElementById('modal-refresh-btn').onclick = async () => {
-                const wordPromptVersion = String(word.promptVersion || word.aiData?.promptVersion || '').trim();
+                const wordPromptVersion = resolveAuthoritativePromptVersion(word) || '';
                 // نسخه‌ی مجاز (>= MIN_SUPPORTED_PROMPT_VERSION) هم اجازه‌ی «رفع نقص فقط» دارد،
                 // نه فقط نسخه‌ی دقیقاً برابر با آخرین PROMPT_VERSION.
                 const isCurrentVersion = !isVersionOutdated(wordPromptVersion);
@@ -55009,7 +55246,7 @@ Every field must be filled with real linguistic data. If isValid is false, still
             if (wordId) {
                 const word = localWordsCache.find(w => w.id === wordId);
                 if (word) {
-                    const wordPromptVersion = String(word.promptVersion || word.aiData?.promptVersion || '').trim();
+                    const wordPromptVersion = resolveAuthoritativePromptVersion(word) || '';
                     // نسخه‌ی مجاز (>= MIN_SUPPORTED_PROMPT_VERSION) هم اجازه‌ی «رفع نقص فقط» دارد،
                     // نه فقط نسخه‌ی دقیقاً برابر با آخرین PROMPT_VERSION.
                     const isCurrentVersion = !isVersionOutdated(wordPromptVersion);
@@ -55380,7 +55617,7 @@ Every field must be filled with real linguistic data. If isValid is false, still
 
             const hasAiChange = isFreshRefetch || !areAiDataSnapshotsEquivalent(word.aiData, mergedAiResponse, term);
             const hasOriginalTermChange = normalizeText(normalizedOriginalTerm || '') !== normalizeText(word.originalTerm || '');
-            const hasPromptVersionChange = String(word.promptVersion || word.aiData?.promptVersion || '').trim() !== PROMPT_VERSION;
+            const hasPromptVersionChange = (resolveAuthoritativePromptVersion(word) || '') !== PROMPT_VERSION;
 
             if (!hasAiChange && !hasOriginalTermChange && !hasPromptVersionChange) {
                 return { status: 'unchanged', word };
@@ -55480,6 +55717,7 @@ Every field must be filled with real linguistic data. If isValid is false, still
                         console.warn('[collision-merge] post-merge gap fix failed:', e);
                     }
                     const collisionWordRef = doc(db, 'users', currentUser.uid, getWordsCollectionName(), collisionWord.id);
+                    if (collisionMergedAiData && typeof collisionMergedAiData === 'object') collisionMergedAiData.promptVersion = PROMPT_VERSION;
                     const tempCollisionWord = { ...collisionWord, aiData: collisionMergedAiData, promptVersion: PROMPT_VERSION };
                     const collisionUpdateData = {
                         aiData: collisionMergedAiData,
@@ -55547,6 +55785,7 @@ Every field must be filled with real linguistic data. If isValid is false, still
             // خطایِ isAmbiguous بالاتر) یعنی این اجرا دیگر به ابهام برنخورد، پس پرچم
             // را همین‌جا پاک می‌کنیم.
             try { applyFreshDerivedDedupeAgainstOwnStandaloneWords(mergedAiResponse, word.originalTerm, word.id); } catch (e) {}
+            if (mergedAiResponse && typeof mergedAiResponse === 'object') mergedAiResponse.promptVersion = PROMPT_VERSION;
             const tempUpdatedWord = { ...word, aiData: mergedAiResponse, promptVersion: PROMPT_VERSION, requiresManualRootConfirmation: false };
             const updateData = {
                 aiData: mergedAiResponse,
@@ -57353,11 +57592,12 @@ Return ONLY the word/phrase itself. Nothing else.`;
             const termToSave = rootTerm;
 
             const now = new Date();
+            const savedAnalysisPromptVersion = resolveAuthoritativePromptVersion({ aiData: analysisData }) || PROMPT_VERSION;
             await addDoc(wordsCollectionRef, {
                 originalTerm: termToSave,
                 aiData: analysisData,
                 categories: [],
-                promptVersion: PROMPT_VERSION,
+                promptVersion: savedAnalysisPromptVersion,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
                 lastReviewed: null,
@@ -63468,6 +63708,23 @@ Return a JSON object: {
         }
 
         
+        function __resolveCompactGlobalDocPromptVersion(data) {
+            if (!data || typeof data !== 'object') return null;
+            const inner = String(data.aiData?.promptVersion || '').trim();
+            if (__isValidSemverVersion(inner)) return inner;
+            const hasFullAi = !!(data.aiData && (data.aiData.nounForms || data.aiData.verbConjugations || data.aiData.examples || data.aiData.adjectiveForms));
+            if (hasFullAi) return resolveAuthoritativePromptVersion(data);
+            const root = String(data.promptVersion || '').trim();
+            if (!__isValidSemverVersion(root)) return null;
+            // اگر شیء aiData وجود دارد (مثلاً از REST mask که aiData.promptVersion را هم درخواست کرده)،
+            // ولی aiData.promptVersion غایب است و root >= 7.18.1 است، آن root از باگ قدیمی کپی بوده است.
+            const hasRestAiMask = !!(data.aiData && typeof data.aiData === 'object' && !data.__isCompactGlobalListItem);
+            if (hasRestAiMask && comparePromptVersionsAscending(root, PROMPT_VERSION_INNER_STAMP_MIN) >= 0) {
+                return null;
+            }
+            return root;
+        }
+
         function compactCompDocForStorage(data) {
             if (!data) return null;
             const term = data.originalTerm || data.term || data.id || '';
@@ -63478,7 +63735,7 @@ Return a JSON object: {
                 originalTerm: term,
                 meaning: meaning,
                 partOfSpeech: partOfSpeech,
-                promptVersion: String(data.promptVersion || data.aiData?.promptVersion || '').trim() || null,
+                promptVersion: __resolveCompactGlobalDocPromptVersion(data),
                 updatedAt: data.updatedAt || null
             };
         }
@@ -63488,8 +63745,8 @@ Return a JSON object: {
             const term = data.originalTerm || data.term || data.id || '';
             const meaning = data.meaning || extractPersianMeaningForComp(data.aiData) || '';
             const partOfSpeech = data.partOfSpeech || data.aiData?.partOfSpeech || '';
-            const hasFullAi = data.aiData && (data.aiData.nounForms || data.aiData.verbConjugations || data.aiData.examples || data.aiData.adjectiveForms);
-            const pv = String(data.promptVersion || data.aiData?.promptVersion || '').trim() || null;
+            const hasFullAi = !!(data.aiData && (data.aiData.nounForms || data.aiData.verbConjugations || data.aiData.examples || data.aiData.adjectiveForms));
+            const pv = __resolveCompactGlobalDocPromptVersion(data);
             return {
                 id: data.id || buildGlobalWordDocId(term),
                 originalTerm: term,
@@ -63497,6 +63754,8 @@ Return a JSON object: {
                 partOfSpeech: partOfSpeech,
                 promptVersion: pv,
                 updatedAt: data.updatedAt || null,
+                __isCompactGlobalListItem: !hasFullAi,
+                __hasFullGlobalDoc: hasFullAi,
                 aiData: hasFullAi ? data.aiData : {
                     translation: meaning,
                     persianMeaning: meaning,
@@ -63588,6 +63847,7 @@ Return a JSON object: {
             if (compact) {
                 params.append('mask.fieldPaths', 'originalTerm');
                 params.append('mask.fieldPaths', 'promptVersion');
+                params.append('mask.fieldPaths', 'createdAt');
                 params.append('mask.fieldPaths', 'updatedAt');
                 params.append('mask.fieldPaths', 'aiData.promptVersion');
                 params.append('mask.fieldPaths', 'aiData.translation');
@@ -63640,16 +63900,17 @@ Return a JSON object: {
         async function ensureFullGlobalWordData(item) {
             if (!item) return null;
             const curAi = item.aiData;
-            const isFull = curAi && (curAi.examples || curAi.nounForms || curAi.verbConjugations || curAi.adjectiveForms || curAi.collocations);
-            const hasVersionKnown = item.promptVersion !== undefined || Boolean(curAi?.promptVersion);
-            if (isFull && hasVersionKnown) return item;
+            const isFull = !!(curAi && (curAi.examples || curAi.nounForms || curAi.verbConjugations || curAi.adjectiveForms || curAi.collocations));
+            if (isFull && item.__hasFullGlobalDoc === true) return item;
 
             const term = item.originalTerm || item.id;
             try {
                 const rec = await getGlobalWordRecord(term);
                 if (rec && rec.aiData) {
                     item.aiData = rec.aiData;
-                    item.promptVersion = String(rec.promptVersion || rec.aiData?.promptVersion || '').trim() || null;
+                    item.promptVersion = resolveAuthoritativePromptVersion(rec);
+                    item.__isCompactGlobalListItem = false;
+                    item.__hasFullGlobalDoc = true;
                     if (rec.pronunciationRefs) item.pronunciationRefs = rec.pronunciationRefs;
                     return item;
                 }
@@ -63660,7 +63921,9 @@ Return a JSON object: {
                 const restDoc = await fetchGlobalWordDocByIdViaRest(globalCollectionName, item.id || buildGlobalWordDocId(term));
                 if (restDoc && restDoc.aiData) {
                     item.aiData = restDoc.aiData;
-                    item.promptVersion = String(restDoc.promptVersion || restDoc.aiData?.promptVersion || '').trim() || null;
+                    item.promptVersion = resolveAuthoritativePromptVersion(restDoc);
+                    item.__isCompactGlobalListItem = false;
+                    item.__hasFullGlobalDoc = true;
                     if (Array.isArray(restDoc.pronunciationRefs)) item.pronunciationRefs = restDoc.pronunciationRefs;
                     return item;
                 }
@@ -63700,7 +63963,7 @@ Return a JSON object: {
                 const docId = buildGlobalWordDocId(term);
                 if (!docId || existingGlobalIds.has(docId) || seenIds.has(docId)) continue;
                 seenIds.add(docId);
-                toBackfill.push({ term, aiData: w.aiData, promptVersion: String(w.promptVersion || w.aiData?.promptVersion || '').trim() || null });
+                toBackfill.push({ term, aiData: w.aiData, promptVersion: resolveAuthoritativePromptVersion(w) });
             }
 
             if (toBackfill.length === 0) return;
@@ -64091,7 +64354,7 @@ Return a JSON object: {
             try {
                 await ensureFullGlobalWordData(item);
                 await saveWordSilentlyToBank(item.aiData, item.originalTerm || term, {
-                    promptVersion: item.promptVersion || item.aiData?.promptVersion || null,
+                    promptVersion: resolveAuthoritativePromptVersion(item),
                     preserveSourcePromptVersion: true,
                     fromGlobalDb: true
                 });
@@ -64533,6 +64796,311 @@ Return a JSON object: {
             return { words: report.length, report };
         }
 
+        // 🔧 ترمیم نسخه‌های پرامپتِ مسموم‌شده (هم بانک شخصی و هم بانک جامع):
+        // در نسخه‌های پیش از v15.1.1، افزودن واژه از بانک جامع فقط فیلد ریشه‌ای promptVersion را
+        // به نسخه‌ی فعلی اپ (مثل 10.0.0 یا 9.1.0) ارتقا می‌داد، در حالی که aiData.promptVersion
+        // (که تنها در لحظه‌ی تولید/بروزرسانی واقعی توسط AI ثبت می‌شود) روی نسخه‌ی واقعی باقی می‌ماند.
+        // این تابع با استفاده از مدارک قطعی (۱. تفاوت root و aiData.promptVersion؛ ۲. تطابق محتوا با
+        // نسخه‌ی واقعی در بانک جامع برای کلماتِ کپی‌شده در v15.1.1؛ ۳. غیاب aiData.promptVersion در
+        // نسخه‌های >= 7.18.1؛ ۴. مدال‌های اسکلتی؛ ۵. تاریخ قدیمی‌تر از انتشار 10.0.0) نسخه‌ی واقعی
+        // تمام واژه‌های آسیب‌دیده را بدون هیچ خطای مثبتِ کاذب بازیابی می‌کند.
+        async function repairPoisonedPromptVersions(options = {}) {
+            const apply = options.apply !== false;
+            const includeGlobal = options.includeGlobal !== undefined ? !!options.includeGlobal : isGlobalAdminUser();
+            const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
+
+            const report = {
+                globalScanned: 0,
+                globalFixed: 0,
+                localScanned: 0,
+                localFixed: 0,
+                globalDetails: [],
+                localDetails: []
+            };
+
+            // گام ۱: دریافت سبک فهرست تمام اسناد بانک جامع (فقط promptVersion + aiData.promptVersion + تاریخ‌ها)
+            const globalMap = new Map(); // docId -> meta
+            try {
+                let pageToken = null;
+                let pageIndex = 0;
+                while (true) {
+                    pageIndex++;
+                    const page = await fetchGlobalWordsPageWithRetry(globalCollectionName, pageToken, 300);
+                    const docs = Array.isArray(page?.docs) ? page.docs : [];
+                    for (const d of docs) {
+                        if (!d || !d.id) continue;
+                        report.globalScanned++;
+                        const rootPv = String(d.promptVersion || '').trim();
+                        const innerPv = String(d.aiData?.promptVersion || '').trim();
+                        const hasInner = __isValidSemverVersion(innerPv);
+                        const hasRoot = __isValidSemverVersion(rootPv);
+                        const cMs = __timestampToMillisSafe(d.createdAt);
+                        const uMs = __timestampToMillisSafe(d.updatedAt);
+                        const impossible10 = (rootPv === '10.0.0' || innerPv === '10.0.0')
+                            && (cMs > 0 || uMs > 0)
+                            && (!cMs || cMs < PROMPT_VERSION_10_LAUNCH_MS)
+                            && (!uMs || uMs < PROMPT_VERSION_10_LAUNCH_MS);
+
+                        let truePv = null;
+                        let needsGlobalFix = false;
+                        let globalReason = '';
+                        let clearInner = false;
+
+                        if (impossible10) {
+                            truePv = null;
+                            needsGlobalFix = true;
+                            globalReason = 'impossible_10_timestamp';
+                            clearInner = true;
+                        } else if (hasInner) {
+                            truePv = innerPv;
+                            if ((rootPv || null) !== innerPv) {
+                                needsGlobalFix = true;
+                                globalReason = 'root_inner_mismatch';
+                            }
+                        } else if (hasRoot && comparePromptVersionsAscending(rootPv, PROMPT_VERSION_INNER_STAMP_MIN) >= 0) {
+                            // فقط اگر REST واقعاً aiData را برگردانده (نه سند خالی)
+                            if (d.aiData && typeof d.aiData === 'object') {
+                                truePv = null;
+                                needsGlobalFix = true;
+                                globalReason = 'missing_inner_version';
+                            } else {
+                                truePv = rootPv;
+                            }
+                        } else {
+                            truePv = hasRoot ? rootPv : null;
+                        }
+
+                        globalMap.set(d.id, {
+                            id: d.id,
+                            originalTerm: String(d.originalTerm || d.id).trim(),
+                            rootPv: rootPv || null,
+                            innerPv: innerPv || null,
+                            truePv,
+                            needsGlobalFix,
+                            globalReason,
+                            clearInner
+                        });
+                    }
+                    if (!page?.nextPageToken || pageIndex >= 60) break;
+                    pageToken = page.nextPageToken;
+                }
+            } catch (err) {
+                console.warn('[PromptVersionRepair] Failed to scan global DB:', err);
+            }
+
+            // گام ۲: اصلاح فیلد ریشه‌ایِ مسموم‌شده در بانک جامع (برای ادمین)
+            const globalFixes = [...globalMap.values()].filter(g => g.needsGlobalFix);
+            for (const g of globalFixes) {
+                report.globalDetails.push({
+                    id: g.id,
+                    term: g.originalTerm,
+                    fromRoot: g.rootPv,
+                    fromInner: g.innerPv,
+                    to: g.truePv,
+                    reason: g.globalReason
+                });
+            }
+            if (apply && includeGlobal && isGlobalAdminUser() && globalFixes.length > 0) {
+                let batch = writeBatch(db);
+                let ops = 0;
+                for (const g of globalFixes) {
+                    const ref = doc(db, globalCollectionName, g.id);
+                    const patch = g.clearInner
+                        ? { promptVersion: g.truePv, 'aiData.promptVersion': g.truePv }
+                        : { promptVersion: g.truePv };
+                    batch.update(ref, patch);
+                    ops++;
+                    if (ops >= 400) {
+                        await batch.commit();
+                        batch = writeBatch(db);
+                        ops = 0;
+                    }
+                }
+                if (ops > 0) await batch.commit();
+                report.globalFixed = globalFixes.length;
+
+                // بروزرسانی کش‌های بانک جامع در حافظه و IndexedDB
+                try { globalWordRecordCache.clear(); } catch (e) {}
+                try {
+                    if (Array.isArray(comprehensiveWordsCache) && comprehensiveWordsCache.length > 0) {
+                        const fixById = new Map(globalFixes.map(g => [g.id, g]));
+                        comprehensiveWordsCache.forEach(item => {
+                            const f = item && fixById.get(item.id);
+                            if (f) {
+                                item.promptVersion = f.truePv;
+                                if (item.aiData && typeof item.aiData === 'object' && f.clearInner) {
+                                    delete item.aiData.promptVersion;
+                                }
+                            }
+                        });
+                        saveCompWordsToIDB(getLanguageCode(learningLanguage), comprehensiveWordsCache).catch(() => {});
+                    }
+                } catch (e) {}
+            }
+
+            // گام ۳: بررسی و اصلاح واژگان بانک شخصی کاربر
+            const words = Array.isArray(localWordsCache) ? localWordsCache : [];
+            const fullGlobalCache = new Map(); // docId -> fullDoc | null
+            const getFullGlobalDoc = async (docId) => {
+                if (fullGlobalCache.has(docId)) return fullGlobalCache.get(docId);
+                let fullDoc = null;
+                try {
+                    const snap = await getDoc(doc(db, globalCollectionName, docId));
+                    if (snap.exists()) fullDoc = { id: snap.id, ...snap.data() };
+                } catch (e) {}
+                if (!fullDoc) {
+                    try { fullDoc = await fetchGlobalWordDocByIdViaRest(globalCollectionName, docId); } catch (e) {}
+                }
+                fullGlobalCache.set(docId, fullDoc);
+                return fullDoc;
+            };
+
+            const localUpdates = [];
+            for (let i = 0; i < words.length; i++) {
+                const w = words[i];
+                if (!w || !w.id || w._deleted || String(w.status || '').toLowerCase() === 'deleted') continue;
+                report.localScanned++;
+
+                const rootPv = String(w.promptVersion || '').trim();
+                const innerPv = String(w.aiData?.promptVersion || '').trim();
+                const hasInner = __isValidSemverVersion(innerPv);
+                const hasRoot = __isValidSemverVersion(rootPv);
+
+                const candidateDocIds = [
+                    w.originalTerm,
+                    w.aiData?.baseForm,
+                    w.aiData?.analysisOf
+                ].map(t => t ? buildGlobalWordDocId(t) : '').filter(Boolean);
+                let g = null;
+                for (const cid of candidateDocIds) {
+                    if (globalMap.has(cid)) { g = globalMap.get(cid); break; }
+                }
+
+                let targetPv;
+                let reason = '';
+
+                // قاعده L0: مدال اسکلتی هرگز نباید نسخه‌ی پرامپت داشته باشد
+                if (!w.aiData || typeof w.aiData !== 'object' || __isStubAiData(w.aiData)) {
+                    if (rootPv || innerPv) {
+                        targetPv = null;
+                        reason = 'stub_had_version';
+                    }
+                }
+
+                // قاعده L2: کلمه‌ای که ادعای 10.0.0 دارد (مثلاً در پنجره‌ی v15.1.1 از رکورد مسمومِ
+                // بانک جامع کپی شده)، در حالی که نسخه‌ی واقعیِ آن در بانک جامع قدیمی‌تر (یا خالی) است
+                // و محتوای اصلیِ aiData دقیقاً یکسان با بانک جامع است → بازیابی دقیق نسخه‌ی واقعی!
+                if (targetPv === undefined && (rootPv === '10.0.0' || innerPv === '10.0.0') && g && g.truePv !== '10.0.0') {
+                    const fullGlobal = await getFullGlobalDoc(g.id);
+                    if (fullGlobal?.aiData && __areCoreAiDataIdenticalForVersionCheck(w.aiData, fullGlobal.aiData)) {
+                        targetPv = g.truePv;
+                        reason = 'matched_poisoned_global_copy';
+                    }
+                }
+
+                // قاعده L4: ادعای 10.0.0 با تاریخ‌های قدیمی‌تر از زمان انتشار 10.0.0 (ناممکنِ زمانی)
+                if (targetPv === undefined && (rootPv === '10.0.0' || innerPv === '10.0.0')) {
+                    const cMs = __timestampToMillisSafe(w.createdAt);
+                    const uMs = __timestampToMillisSafe(w.updatedAt);
+                    if ((cMs > 0 || uMs > 0) && (!cMs || cMs < PROMPT_VERSION_10_LAUNCH_MS) && (!uMs || uMs < PROMPT_VERSION_10_LAUNCH_MS)) {
+                        targetPv = (g && g.truePv && g.truePv !== '10.0.0') ? g.truePv : null;
+                        reason = 'impossible_10_timestamp';
+                    }
+                }
+
+                // قاعده L1: تفاوت فیلد ریشه‌ای و aiData.promptVersion (امضای قطعی باگ کپیِ پیش از v15.1.1)
+                if (targetPv === undefined && hasInner && (rootPv || null) !== innerPv) {
+                    targetPv = innerPv;
+                    reason = 'root_inner_mismatch';
+                }
+
+                // قاعده L3: غیاب aiData.promptVersion در حالی که فیلد ریشه‌ای نسخه‌ی >= 7.18.1 را ادعا می‌کند
+                if (targetPv === undefined && !hasInner && hasRoot && comparePromptVersionsAscending(rootPv, PROMPT_VERSION_INNER_STAMP_MIN) >= 0) {
+                    let recovered = null;
+                    if (g && g.truePv && comparePromptVersionsAscending(g.truePv, rootPv) < 0) {
+                        const fullGlobal = await getFullGlobalDoc(g.id);
+                        if (fullGlobal?.aiData && __areCoreAiDataIdenticalForVersionCheck(w.aiData, fullGlobal.aiData)) {
+                            recovered = g.truePv;
+                        }
+                    }
+                    targetPv = recovered;
+                    reason = 'missing_inner_version';
+                }
+
+                if (targetPv !== undefined && ((rootPv || null) !== targetPv || (innerPv || null) !== targetPv)) {
+                    report.localDetails.push({
+                        id: w.id,
+                        term: String(w.originalTerm || '').trim(),
+                        fromRoot: rootPv || null,
+                        fromInner: innerPv || null,
+                        to: targetPv,
+                        reason
+                    });
+                    localUpdates.push({ index: i, id: w.id, targetPv });
+                }
+            }
+
+            if (apply && localUpdates.length > 0) {
+                for (const u of localUpdates) {
+                    const cur = localWordsCache[u.index];
+                    if (!cur || cur.id !== u.id) continue;
+                    const nextAi = { ...(cur.aiData || {}) };
+                    if (u.targetPv) nextAi.promptVersion = u.targetPv;
+                    else delete nextAi.promptVersion;
+                    const nextNeedsUpdate = isWordIncomplete({ ...cur, aiData: nextAi, promptVersion: u.targetPv });
+                    localWordsCache[u.index] = {
+                        ...cur,
+                        promptVersion: u.targetPv,
+                        aiData: nextAi,
+                        needsUpdateTag: nextNeedsUpdate
+                    };
+                    if (cur.id) wordIdIndex.set(cur.id, localWordsCache[u.index]);
+                }
+
+                if (wordsCollectionRef && currentUser) {
+                    let batch = writeBatch(db);
+                    let ops = 0;
+                    for (const u of localUpdates) {
+                        const updated = localWordsCache[u.index];
+                        if (!updated || !u.id) continue;
+                        batch.update(doc(db, 'users', currentUser.uid, getWordsCollectionName(), u.id), {
+                            promptVersion: u.targetPv,
+                            'aiData.promptVersion': u.targetPv,
+                            needsUpdateTag: !!updated.needsUpdateTag,
+                            updatedAt: serverTimestamp()
+                        });
+                        ops++;
+                        if (ops >= 200) {
+                            await batch.commit();
+                            batch = writeBatch(db);
+                            ops = 0;
+                        }
+                    }
+                    if (ops > 0) await batch.commit();
+                }
+
+                report.localFixed = localUpdates.length;
+                try { saveLocalWordsCache(); } catch (e) { try { scheduleSaveLocalCache(); } catch (e2) {} }
+                try { rebuildSearchIndexes(); } catch (e) {}
+                try { updateAllUI(); } catch (e) {}
+            }
+
+            console.log('[PromptVersionRepair] Done:', {
+                apply,
+                includeGlobal,
+                globalScanned: report.globalScanned,
+                globalFixed: report.globalFixed,
+                globalCandidates: report.globalDetails.length,
+                localScanned: report.localScanned,
+                localFixed: report.localFixed,
+                localCandidates: report.localDetails.length,
+                sampleLocal: report.localDetails.slice(0, 15),
+                sampleGlobal: report.globalDetails.slice(0, 15)
+            });
+            return report;
+        }
+        window.repairPoisonedPromptVersions = repairPoisonedPromptVersions;
+
         const optimizeDatabaseBtn = document.getElementById('optimize-database-btn');
         if (optimizeDatabaseBtn) {
             optimizeDatabaseBtn.addEventListener('click', async () => {
@@ -64547,6 +65115,14 @@ Return a JSON object: {
                         separableMigrateRes = await migrateSeparablePhrasesToBaseVerb({ apply: true });
                     } catch (smErr) { console.warn('[Optimize] separable migration failed', smErr); }
                     const result = await repairLocalDatabaseCaches();
+                    // گام ۱.۲: ترمیم نسخه‌های پرامپتِ مسموم‌شده (بانک شخصی + برای ادمین: بانک جامع)
+                    // باید پیش از گام‌های بعدی و پیش از pushCleanedWordsToGlobalDb اجرا شود تا هیچ نسخه‌ی
+                    // جعلی به بانک جامع منتقل نشود و شمارنده‌ی واژگان نیازمند بروزرسانی دقیق گردد.
+                    let promptVerRepairRes = null;
+                    try {
+                        if (typeof showLoading === 'function') showLoading('در حال بررسی و ترمیم نسخه‌های واقعی پرامپت واژگان...');
+                        promptVerRepairRes = await repairPoisonedPromptVersions({ apply: true, includeGlobal: isGlobalAdminUser() });
+                    } catch (pvErr) { console.warn('[Optimize] promptVersion repair failed', pvErr); }
                     // گام ۱.۵: مدال‌های اسکلتیِ اشتباه/تکراریِ ساخته‌شده توسطِ باگِ گاردِ ریشه‌ی فعل را به کلمه‌ی مادر برگردان.
                     let spinRepairRes = null;
                     try {
@@ -64621,7 +65197,9 @@ Return a JSON object: {
                     const globalStubRemoved = Number(globalStubRes?.removed || 0);
                     const dupDerivedWords = Number(dupDerivedRes?.words || 0);
                     const dupDerivedTerms = Number(dupDerivedRes?.terms || 0);
-                    alert(`بازسازی و پاکسازی با موفقیت انجام شد.\n${separableMigrateRes && (separableMigrateRes.moved.length || separableMigrateRes.noBase.length) ? `فعل عبارتی (فعل+ذره): ${separableMigrateRes.moved.length} مورد به مدالِ فعلِ ساده منتقل شد (${separableMigrateRes.moved.slice(0, 5).map((m) => m.phrase + ' ← ' + m.from).join(' | ')})${separableMigrateRes.noBase.length ? `؛ ${separableMigrateRes.noBase.length} مورد مدالِ فعلِ ساده نداشت و فقط از مدالِ پیشوندی حذف شد: ${separableMigrateRes.noBase.slice(0, 5).map((m) => m.phrase).join('، ')} — برای دیدنشان در مدالِ فعلِ ساده، همان عبارت را جستجو کنید` : ''}.\n` : ''}${globalPushRes && globalPushRes.pushed ? `${globalPushRes.pushed} مدالِ اصلاح‌شده در بانک جامع هم بروز شد.\n` : ''}${searchedElsewhereRes && searchedElsewhereRes.terms ? `${searchedElsewhereRes.terms} اصطلاحِ جستجوشده‌ی بلاتکلیف (که الان در مدالِ دیگری جا دارد) از ${searchedElsewhereRes.words} مدال تعیین‌تکلیف شد: ${searchedElsewhereRes.list.slice(0, 6).map((x) => `${x.word} ← ${x.term}`).join(' | ')}\n` : ''}${sharedDerivedRes && sharedDerivedRes.terms && !sharedDerivedRes.cancelled ? `${sharedDerivedRes.terms} مشتقِ مشترک بین چند مدال فقط در مناسب‌ترین مدال نگه داشته شد (از ${sharedDerivedRes.words} مدال حذف شد${sharedDerivedRes.skipped.length ? `؛ ${sharedDerivedRes.skipped.length} مورد مبهم دست‌نخورده ماند — فهرست در کنسول` : ''}).\n` : ''}${inflectedNounRes && inflectedNounRes.words ? `جدول اسم‌های مشتقِ ${inflectedNounRes.words} واژه اصلاح شد (ستونِ صرف‌شده/تکراری حذف شد): ${inflectedNounRes.report.slice(0, 8).map(r => `${r.term} ← ${r.removed.join('، ')}`).join(' | ')}${inflectedNounRes.words > 8 ? ' …' : ''}\n` : ''}${repairedCount} رکورد ناقص از روی دیتای کاربر تعمیر شد.\n${cleanedCount} رکورد در پاکسازی/استانداردسازی اصلاح شد (حذف ** از مثال‌ها و موارد ساختاری).\n${orphanRes ? `${orphanRes.total - orphanRes.failed.length} فلش‌کارت بدون مدال در بخش مناسب مدال ثبت شد (باقی‌مانده: ${orphanRes.remaining ?? 0}، ناموفق: ${orphanRes.failed.length}).${orphanRes.synced ? ` ${orphanRes.synced} فلش‌کارت با معنی/مثالِ مدال هم‌گام شد.` : ''}${orphanRes.spunOut && orphanRes.spunOut.length ? ` ${orphanRes.spunOut.length} عبارت که در مدال آن کلمه جایی نداشت، مدال جداگانه گرفت.` : ''}` : 'تعیین‌تکلیف فلش‌کارت‌های بدون مدال انجام نشد (کنسول را ببینید).'}${staleRes && staleRes.keys ? `\n${staleRes.keys} رکورد SRS عبارتِ رهاشده (بدون عبارت در مدال) پاک شد.` : ''}${spinRepairRes && spinRepairRes.removed.length ? `\n${spinRepairRes.removed.length} مدالِ اسکلتیِ اشتباه/تکراری (بدون هیچ مرورِ قبلی) به کلمه‌ی مادرشان برگردانده شد${spinRepairRes.skipped.length ? ` (${spinRepairRes.skipped.length} مورد نامطمئن دست‌نخورده ماند — گزارش در کنسول)` : ''}.` : ''}\n${hygieneRes && (hygieneRes.foreignScript.length + hygieneRes.junkSearched.length + hygieneRes.ghostVerdicts.length + hygieneRes.dedupe.length + hygieneRes.staleGapMarkers.length) ? `\nبهداشت دیتابیس: ${hygieneRes.foreignScript.length} واژه از نویسه‌ی بیگانه پاک شد، ${hygieneRes.junkSearched.length} عبارتِ زباله‌ی جستجو، ${hygieneRes.ghostVerdicts.length} حکمِ بی‌اثر، ${hygieneRes.dedupe.length} مورد تکراری و ${hygieneRes.staleGapMarkers.length} نشانه‌ی کهنه‌ی رفع نقص اصلاح شد.` : ''}${dupDerivedTerms > 0 ? `\n${dupDerivedTerms} مشتقِ تکراری (که مدالِ مستقلِ خودش را داشت) از ${dupDerivedWords} مدال حذف شد.` : ''}${globalStubRemoved > 0 ? `\n${globalStubRemoved} مدخلِ ناقص (فقط ترجمه/تلفظ، بدون توضیح/مثال/جدول) از بانک جامع واژگان حذف شد.` : ''}${refCleanRes && refCleanRes.cleaned.length ? `\n${refCleanRes.cleaned.length} واژه‌ی تک‌کلمه‌ایِ بدون ردیفِ جدول (نه مشتقِ مدالِ والد) از مدالِ والد جدا شد و مدالِ جداگانه‌ی ناقص گرفت (پیشرفتِ مرورشان حفظ شد؛ در «بروزرسانی واژگان» کامل می‌شوند).` : ''}\n${spinRepairRes && spinRepairRes.removed.length ? 'هیچ واژه‌ی مرورشده‌ای حذف نشد' : 'هیچ واژه‌ای حذف نشد'} و محتوای جمله‌ها حفظ شد.${globalPushRes ? `\nبانک جامع: ${globalPushRes.pushed} مدال با جایگزینیِ کامل بروز شد${globalPushRes.blocked.length ? `؛ ${globalPushRes.blocked.length} مدال را نگهبان رد کرد (${globalPushRes.blocked.slice(0, 5).join('، ')})` : ''}${globalPushRes.unverified.length ? `؛ ${globalPushRes.unverified.length} مدال بعد از نوشتن هنوز مشتق حذف‌شده داشت (${globalPushRes.unverified.slice(0, 5).join('، ')})` : ''}.` : ''}`);
+                    const pvLocalFixed = Number(promptVerRepairRes?.localFixed || 0);
+                    const pvGlobalFixed = Number(promptVerRepairRes?.globalFixed || 0);
+                    alert(`بازسازی و پاکسازی با موفقیت انجام شد.\n${(pvLocalFixed > 0 || pvGlobalFixed > 0) ? `نسخه‌ی پرامپتِ واقعی بازیابی شد: ${pvLocalFixed} واژه در بانک شما${pvGlobalFixed > 0 ? ` و ${pvGlobalFixed} مدخل در بانک جامع` : ''}.\n` : ''}${separableMigrateRes && (separableMigrateRes.moved.length || separableMigrateRes.noBase.length) ? `فعل عبارتی (فعل+ذره): ${separableMigrateRes.moved.length} مورد به مدالِ فعلِ ساده منتقل شد (${separableMigrateRes.moved.slice(0, 5).map((m) => m.phrase + ' ← ' + m.from).join(' | ')})${separableMigrateRes.noBase.length ? `؛ ${separableMigrateRes.noBase.length} مورد مدالِ فعلِ ساده نداشت و فقط از مدالِ پیشوندی حذف شد: ${separableMigrateRes.noBase.slice(0, 5).map((m) => m.phrase).join('، ')} — برای دیدنشان در مدالِ فعلِ ساده، همان عبارت را جستجو کنید` : ''}.\n` : ''}${globalPushRes && globalPushRes.pushed ? `${globalPushRes.pushed} مدالِ اصلاح‌شده در بانک جامع هم بروز شد.\n` : ''}${searchedElsewhereRes && searchedElsewhereRes.terms ? `${searchedElsewhereRes.terms} اصطلاحِ جستجوشده‌ی بلاتکلیف (که الان در مدالِ دیگری جا دارد) از ${searchedElsewhereRes.words} مدال تعیین‌تکلیف شد: ${searchedElsewhereRes.list.slice(0, 6).map((x) => `${x.word} ← ${x.term}`).join(' | ')}\n` : ''}${sharedDerivedRes && sharedDerivedRes.terms && !sharedDerivedRes.cancelled ? `${sharedDerivedRes.terms} مشتقِ مشترک بین چند مدال فقط در مناسب‌ترین مدال نگه داشته شد (از ${sharedDerivedRes.words} مدال حذف شد${sharedDerivedRes.skipped.length ? `؛ ${sharedDerivedRes.skipped.length} مورد مبهم دست‌نخورده ماند — فهرست در کنسول` : ''}).\n` : ''}${inflectedNounRes && inflectedNounRes.words ? `جدول اسم‌های مشتقِ ${inflectedNounRes.words} واژه اصلاح شد (ستونِ صرف‌شده/تکراری حذف شد): ${inflectedNounRes.report.slice(0, 8).map(r => `${r.term} ← ${r.removed.join('، ')}`).join(' | ')}${inflectedNounRes.words > 8 ? ' …' : ''}\n` : ''}${repairedCount} رکورد ناقص از روی دیتای کاربر تعمیر شد.\n${cleanedCount} رکورد در پاکسازی/استانداردسازی اصلاح شد (حذف ** از مثال‌ها و موارد ساختاری).\n${orphanRes ? `${orphanRes.total - orphanRes.failed.length} فلش‌کارت بدون مدال در بخش مناسب مدال ثبت شد (باقی‌مانده: ${orphanRes.remaining ?? 0}، ناموفق: ${orphanRes.failed.length}).${orphanRes.synced ? ` ${orphanRes.synced} فلش‌کارت با معنی/مثالِ مدال هم‌گام شد.` : ''}${orphanRes.spunOut && orphanRes.spunOut.length ? ` ${orphanRes.spunOut.length} عبارت که در مدال آن کلمه جایی نداشت، مدال جداگانه گرفت.` : ''}` : 'تعیین‌تکلیف فلش‌کارت‌های بدون مدال انجام نشد (کنسول را ببینید).'}${staleRes && staleRes.keys ? `\n${staleRes.keys} رکورد SRS عبارتِ رهاشده (بدون عبارت در مدال) پاک شد.` : ''}${spinRepairRes && spinRepairRes.removed.length ? `\n${spinRepairRes.removed.length} مدالِ اسکلتیِ اشتباه/تکراری (بدون هیچ مرورِ قبلی) به کلمه‌ی مادرشان برگردانده شد${spinRepairRes.skipped.length ? ` (${spinRepairRes.skipped.length} مورد نامطمئن دست‌نخورده ماند — گزارش در کنسول)` : ''}.` : ''}\n${hygieneRes && (hygieneRes.foreignScript.length + hygieneRes.junkSearched.length + hygieneRes.ghostVerdicts.length + hygieneRes.dedupe.length + hygieneRes.staleGapMarkers.length) ? `\nبهداشت دیتابیس: ${hygieneRes.foreignScript.length} واژه از نویسه‌ی بیگانه پاک شد، ${hygieneRes.junkSearched.length} عبارتِ زباله‌ی جستجو، ${hygieneRes.ghostVerdicts.length} حکمِ بی‌اثر، ${hygieneRes.dedupe.length} مورد تکراری و ${hygieneRes.staleGapMarkers.length} نشانه‌ی کهنه‌ی رفع نقص اصلاح شد.` : ''}${dupDerivedTerms > 0 ? `\n${dupDerivedTerms} مشتقِ تکراری (که مدالِ مستقلِ خودش را داشت) از ${dupDerivedWords} مدال حذف شد.` : ''}${globalStubRemoved > 0 ? `\n${globalStubRemoved} مدخلِ ناقص (فقط ترجمه/تلفظ، بدون توضیح/مثال/جدول) از بانک جامع واژگان حذف شد.` : ''}${refCleanRes && refCleanRes.cleaned.length ? `\n${refCleanRes.cleaned.length} واژه‌ی تک‌کلمه‌ایِ بدون ردیفِ جدول (نه مشتقِ مدالِ والد) از مدالِ والد جدا شد و مدالِ جداگانه‌ی ناقص گرفت (پیشرفتِ مرورشان حفظ شد؛ در «بروزرسانی واژگان» کامل می‌شوند).` : ''}\n${spinRepairRes && spinRepairRes.removed.length ? 'هیچ واژه‌ی مرورشده‌ای حذف نشد' : 'هیچ واژه‌ای حذف نشد'} و محتوای جمله‌ها حفظ شد.${globalPushRes ? `\nبانک جامع: ${globalPushRes.pushed} مدال با جایگزینیِ کامل بروز شد${globalPushRes.blocked.length ? `؛ ${globalPushRes.blocked.length} مدال را نگهبان رد کرد (${globalPushRes.blocked.slice(0, 5).join('، ')})` : ''}${globalPushRes.unverified.length ? `؛ ${globalPushRes.unverified.length} مدال بعد از نوشتن هنوز مشتق حذف‌شده داشت (${globalPushRes.unverified.slice(0, 5).join('، ')})` : ''}.` : ''}`);
                     if (dataManagementModal) dataManagementModal.classList.add('hidden');
                 } catch (e) {
                     console.error('[Optimize] Failed:', e);
