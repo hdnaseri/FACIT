@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.23"></script>
+    <script src="api-utils-v2.js?v=15.0.24"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.23';
+        const APP_VERSION = '15.0.24';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -9965,7 +9965,8 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
    - **A. VERB:**
      - Test ALL derived-noun patterns (on base stem AND common prefixes \`an-, be-, for-, op-, af-, ud-\`, removing \`sig\` first for reflexives): \`-else\` (føle→følelse, beklage→beklagelse, undersøge→undersøgelse, skrive→skrivelse), \`-ing\` (føre→føring, belyse→belysning, handle→handling), \`-ning\` (bygge→bygning, regne→regning, holde→holdning), \`-ring\` (udfordre→udfordring, forsikre→forsikring, styre→styring), \`-er\` (føre→fører, lede→leder, bygge→bygger), \`-sel\` (køre→kørsel, færdes→færdsel), \`-en\` (skelne→skelnen), zero-derivation (lege→leg, tale→tale, holde→hold), \`-tion/-sion\` (producere→produktion, diskutere→diskussion). Special check: "at skaffe" → MUST check "en anskaffelse".
      - **S-Passive (\`presentPassive\`):** Mandatory whenever natural — bare Danish S-passive word ONLY with NO Persian gloss (stem + \`-s\`, e.g. \`"bruges"\`, \`"ses"\`, \`"afsones"\`, \`"bygges"\`). CRITICAL if "{term}" IS the S-passive form (e.g. searching "afsones" → \`analysisOf: "at afsone"\`, \`presentPassive: "afsones"\`).
-     - **Reciprocal Variant (\`usageVariants\` with \`type: "reciprocal"\`):** Check whether this verb also has a genuinely common two-way/mutual \`-s\` sense distinct from plain passive (e.g. "at møde"→"at mødes", "at se"→"at ses", "at slå"→"at slås", "at skille"→"at skilles", "at følge"→"at følges ad", "at hjælpe"→"at hjælpes ad", "at tale"→"at tales ved"). If YES, add it to \`usageVariants\` (\`type: "reciprocal"\`) with its own concise Persian meaning, inline \`pronunciation\`, \`foundVerbs\`, \`wordFamily\`, and a dedicated example (a verb may legitimately have BOTH \`presentPassive\` AND a \`reciprocal\` \`usageVariants\` entry). NEVER put plain grammatical passive in \`usageVariants\`.
+     - **Reflexive Variant (\`usageVariants\` with \`type: "reflexive"\`):** PROACTIVELY check — even when "{term}" is the plain simple verb — whether bare \`"at <verb> sig"\` (strictly NO extra words after \`sig\`) has a genuinely common, established standalone reflexive sense in Den Danske Ordbog (e.g. "at klare"→"at klare sig", "at vise"→"at vise sig", "at sætte"→"at sætte sig", "at rejse"→"at rejse sig", "at gemme"→"at gemme sig", "at opføre"→"at opføre sig"). If YES, add it to \`usageVariants\` (\`type: "reflexive"\`) with ONE concise Persian meaning, inline \`pronunciation\`, \`foundVerbs\`, \`wordFamily\`, and a dedicated example (NEVER invent rare/forced \`"at <verb> sig"\`, and NEVER include longer idioms with extra words after \`sig\` like "at gå sig en tur").
+     - **Reciprocal Variant (\`usageVariants\` with \`type: "reciprocal"\`):** PROACTIVELY check — even when "{term}" is the plain simple verb — whether this verb also has a genuinely common two-way/mutual \`-s\` sense distinct from plain passive (e.g. "at møde"→"at mødes", "at se"→"at ses", "at slå"→"at slås", "at skille"→"at skilles", "at følge"→"at følges ad", "at hjælpe"→"at hjælpes ad", "at tale"→"at tales ved"). If YES, add it to \`usageVariants\` (\`type: "reciprocal"\`) with ONE concise Persian meaning, inline \`pronunciation\`, \`foundVerbs\`, \`wordFamily\`, and a dedicated example (a verb may legitimately have BOTH \`presentPassive\` AND a \`reciprocal\` and/or \`reflexive\` \`usageVariants\` entry if each is genuinely common). NEVER put plain grammatical passive in \`usageVariants\`.
      - **Derived Adjectives:** Test \`-lig\` (forståelig, spiselig), \`-bar\` (bærbar, hørbar), \`-som\` (følsom). Exclude ordinary participles (except CHECK 1C/1D exceptions).
      - **Prepositions:** Recall full DDO valency (including instrumental \`med\`, e.g. "at plette med", "at klappe på", "at lytte til", "at vente på", "at tænke på") AND check EVERY derived adjective/noun separately for its OWN fixed preposition (e.g. "at spænde" → derived adj "spændt på" anchored to "spændt på", NEVER "at spænde spændt på").
    - **B. ADJECTIVE:**
@@ -10191,7 +10192,7 @@ Applies to any derived shape (participles \`-ende/-et/-t/-ede\`, deverbal nouns 
 1. \`partOfSpeech\` matches \`analysisOf\`/\`baseForm\` (STRICTLY \`"عبارت فعلی"\`, NEVER \`"فعل عبارتی"\`; \`verbMeaning\` is \`null\` whenever root is VERB or NOUN; verb \`translation\` is a Persian infinitive \`ـدن\`/\`ـتن\`; noun \`explanation\` never starts with «این فعل» and \`englishEquivalent\` never starts with \`to \`).
 2. \`translation\`, \`pronunciation\`, \`explanation\`, \`synonyms\`, \`antonyms\`, \`wordFamily\`, \`collocations\` describe ONLY \`analysisOf\`/\`baseForm\` (no sibling-swap, no searched-compound leak, and no grammatical form-link prose inside \`explanation\` — keep that in \`searchedFormInfo\` with single quotes around both terms).
 3. For \`عبارت\` / \`عبارت فعلی\`: \`nounForms\`, \`adjectiveForms\`, \`verbConjugations\` are \`null\`, \`wordFamily\` and \`derivedFormsAnalysis.found*\` are \`[]\`, \`derivationDirection\` is \`"none"\`, while \`pronunciation\` is filled.
-4. Every base word AND every derived adj/noun was checked for fixed prepositions; every \`grammarNotes\` preposition has a matching entry in \`verbPrepositionPatterns\` or \`nominalPrepositionPatterns\`, \`collocations\`, and \`examples\`, with NO concrete object baked in and NO bare stems.
+4. Every base word AND every derived adj/noun was checked for fixed prepositions (and every Danish base verb was proactively checked for common standalone reflexive \`"at <verb> sig"\` and reciprocal \`-s\` \`usageVariants\`); every \`grammarNotes\` preposition has a matching entry in \`verbPrepositionPatterns\` or \`nominalPrepositionPatterns\`, \`collocations\`, and \`examples\`, with NO concrete object baked in and NO bare stems.
 5. \`verbPrepositionPatterns\` and \`nominalPrepositionPatterns\` are ALWAYS arrays (\`[]\` if none), never omitted or \`null\`; \`derivedFormsAnalysis.foundNouns\`/\`foundAdjectives\` match \`nounForms\`/\`adjectiveForms\` lemmas 1-to-1.
 6. No ordinary participles in \`nounForms\` or \`adjectiveForms\` (except \`u-\`, lexicalized, and mandatory 11-verb \`-sætte\` class in \`adjectiveForms\`); past-participle adj forms match the verb's conjugation and \`common\` is never plural; \`pastParticiple\` matches \`presentPerfect\` and agrees with \`adjectiveForms\`.
 7. Every \`nounForms\` object (including siblings) has all 4 inflected forms (or explicit \`notApplicableForms\`/\`pluralOnly: true\`) + inline \`pronunciation\` + pure Persian NOUN meaning (no مصدر مرکب).
