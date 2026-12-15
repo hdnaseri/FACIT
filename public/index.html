@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.25"></script>
+    <script src="api-utils-v2.js?v=15.0.26"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.25';
+        const APP_VERSION = '15.0.26';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -33900,7 +33900,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 					if (!rawStr) return '';
 					return (rawStr.includes(':') ? (splitMeaningPairSmart(rawStr)?.word || rawStr) : rawStr).trim();
 				};
-				const shouldShowSearchedPassiveRow = (rawPassive) => {
+				const shouldShowSearchedPassiveRow = (rawPassive, verbEntry = null) => {
 					const passiveWord = extractBarePassiveWord(rawPassive);
 					if (!passiveWord) return false;
 					const passiveNorm = __tickStrictNormalize(passiveWord);
@@ -33913,9 +33913,25 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 						? String(wordData?.__openedWithTerm || '').trim()
 						: String(wordData?.__openedWithTerm || data?.searchedTerm || '').trim();
 					if (!activeSearchRaw) return false;
-					const cleanedSearch = extractBarePassiveWord(activeSearchRaw).replace(/^(at|to)\s+/i, '').trim();
+					const activeCleanRaw = extractBarePassiveWord(activeSearchRaw);
+					const hasInfinitiveMarker = /^(at|to)\s+/i.test(activeCleanRaw);
+					const cleanedSearch = activeCleanRaw.replace(/^(at|to)\s+/i, '').trim();
 					const searchedNorm = __tickStrictNormalize(cleanedSearch);
-					return !!(searchedNorm && searchedNorm === passiveNorm);
+					if (!searchedNorm || searchedNorm !== passiveNorm) return false;
+					// If the user explicitly clicked/opened a derived reciprocal/reflexive variant
+					// (e.g. "at mødes" from the green derived suggestion), keep the passive row hidden
+					// so the derived "دوطرفه" row gets the green highlight instead of passive stealing it.
+					if (hasInfinitiveMarker && verbEntry) {
+						const activeFullNorm = __tickStrictNormalize(activeCleanRaw);
+						const variants = getVerbUsageVariantEntries(verbEntry);
+						const matchesDerivedVariant = variants.some((variant) => {
+							const dispNorm = __tickStrictNormalize(variant?.display || '');
+							const infNorm = __tickStrictNormalize(variant?.infinitive || '');
+							return (dispNorm && dispNorm === activeFullNorm) || (infNorm && infNorm === activeFullNorm);
+						});
+						if (matchesDerivedVariant) return false;
+					}
+					return true;
 				};
 				const renderVerbDerivedTable = (items, title, isDerivedStyle = true) => {
 					if (!items || items.length === 0) return '';
@@ -33972,7 +33988,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 							return items.some(v => v && itemVariantsByType.get(v)?.reciprocal);
 						}
 						if (row.key === 'presentPassive') {
-							return items.some(v => v && shouldShowSearchedPassiveRow(v.presentPassive));
+							return items.some(v => v && shouldShowSearchedPassiveRow(v.presentPassive, v));
 						}
 						const hasData = items.some(v => v && v[row.key]);
 						return hasData || row.key === 'infinitive' || row.key === 'meaning';
@@ -34146,7 +34162,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 					if (verbConjugations.past) verbItems.push({ label: 'گذشته ساده', value: verbConjugations.past });
 					if (verbConjugations.presentPerfect) verbItems.push({ label: 'حال کامل', value: verbConjugations.presentPerfect });
 					if (verbConjugations.imperative) verbItems.push({ label: 'امری', value: verbConjugations.imperative });
-					if (shouldShowSearchedPassiveRow(verbConjugations.presentPassive)) {
+					if (shouldShowSearchedPassiveRow(verbConjugations.presentPassive, verbConjugations)) {
 						verbItems.push({ label: 'مجهول', value: extractBarePassiveWord(verbConjugations.presentPassive), kind: 'presentPassive' });
 					}
 					if (verbConjugations.presentParticiple) verbItems.push({ label: 'صفت فاعلی', value: verbConjugations.presentParticiple, kind: 'presentParticiple' });
