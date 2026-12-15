@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.24"></script>
+    <script src="api-utils-v2.js?v=15.0.25"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.24';
+        const APP_VERSION = '15.0.25';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -60977,16 +60977,6 @@ Return a JSON object: {
                     const termNorm = normalizeText(sugg.term);
                     const termStripped = stripDanishArticles(sugg.term);
                     const isExactToQuery = (termNorm === queryNorm || termStripped === queryNorm || termNorm === queryStripped || termStripped === queryStripped);
-                    const buildMatchedFormSubtitle = () => {
-                        if (queryHasPersian || !sugg.matchedForm) return '';
-                        const rawMatched = String(sugg.matchedForm || '').trim();
-                        const matchedClean = (rawMatched.includes(':') ? (splitMeaningPair(rawMatched)?.word || rawMatched) : rawMatched).trim();
-                        if (!matchedClean) return '';
-                        const matchedNorm = normalizeText(matchedClean);
-                        const matchedStripped = stripDanishArticles(matchedClean);
-                        if (matchedNorm === termNorm || matchedStripped === termStripped) return '';
-                        return `<span class="block text-content-ltr text-xs text-gray-500 dark:text-gray-400">${hi(matchedClean, query)}</span>`;
-                    };
 
                     if (sugg.type === 'exact') {
                         const exactWord = sugg.wordId ? localWordsCache.find(w => w.id === sugg.wordId) : null;
@@ -61011,7 +61001,6 @@ Return a JSON object: {
                     }
                     else if (sugg.type === 'inflected') {
                         icon = `<i class="fa fa-exchange-alt text-blue-500 mr-4"></i>`;
-                        subtitle = buildMatchedFormSubtitle();
                         if (sugg.wordId) dataAttrs += ` data-word-id="${escapeHtml(sugg.wordId)}"`;
                         if (sugg.wordId) dataAttrs += ` data-open-word-id="${escapeHtml(sugg.wordId)}"`;
                         if (sugg.originalTerm) dataAttrs += ` data-original-term="${escapeHtml(sugg.originalTerm)}"`;
@@ -61080,8 +61069,6 @@ Return a JSON object: {
                                 const n = normalizeText(cleaned);
                                 if (n) subtitle = `<span class="text-xs text-gray-500 dark:text-gray-400">${hi(cleaned, query)}</span>`;
                             } catch (e) {}
-                        } else {
-                            subtitle = buildMatchedFormSubtitle();
                         }
                     }
                     else if (sugg.type === 'global_db') {
@@ -61092,7 +61079,6 @@ Return a JSON object: {
                         } else {
                             icon = `<i class="fa fa-clone ${sugg.isDerivedGlobal ? 'text-gray-500 dark:text-gray-400' : 'text-black dark:text-white'} mr-4"></i>`;
                         }
-                        subtitle = buildMatchedFormSubtitle();
                     }
                     else {
                         icon = `<i class="fa fa-history text-gray-400 mr-4"></i>`;
