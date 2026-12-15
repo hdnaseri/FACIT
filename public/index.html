@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.1.0"></script>
+    <script src="api-utils-v2.js?v=15.1.1"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.1.0';
+        const APP_VERSION = '15.1.1';
         const GLOBAL_ADMIN_EMAIL = 'hdnaseri@gmail.com';
         function isGlobalAdminUser() {
             try {
@@ -36528,7 +36528,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 			}
 			return data;
 		}
-		async function saveWordSilentlyToBank(aiData, termToSave) {
+		async function saveWordSilentlyToBank(aiData, termToSave, options = {}) {
 			if (!currentUser || !wordsCollectionRef) throw new Error('wordsCollectionRef is not ready');
 
 			let normalizedTermToSave = termToSave;
@@ -36547,12 +36547,19 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				}
 			}
 
+			const preserveSourceVersion = !!(options && options.preserveSourcePromptVersion);
+			const explicitSourceVersion = String(options?.promptVersion || aiData?.promptVersion || '').trim();
+			const resolvedPromptVersion = preserveSourceVersion
+				? (explicitSourceVersion || null)
+				: (explicitSourceVersion || PROMPT_VERSION);
+
 			const now = new Date();
             const safeAiData = sanitizeWordAiDataForStorage({
                 ...(aiData || {}),
                 searchedTerm: String(aiData?.searchedTerm || termToSave || '').trim(),
                 userSearchTerm: String(aiData?.userSearchTerm || termToSave || '').trim(),
-                originalTerm: String(aiData?.originalTerm || termToSave || '').trim()
+                originalTerm: String(aiData?.originalTerm || termToSave || '').trim(),
+                promptVersion: resolvedPromptVersion
             }, termToSave);
 			const newWordData = {
 				originalTerm: normalizedTermToSave,
@@ -36567,22 +36574,28 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 				easeFactor: 2.5,
 				repetitions: 0,
 				status: 'new',
-				promptVersion: PROMPT_VERSION
+				promptVersion: resolvedPromptVersion
 			};
+			try {
+				newWordData.needsUpdateTag = isWordIncomplete({ aiData: safeAiData, promptVersion: resolvedPromptVersion });
+			} catch (e) {}
 			if (safeAiData?.usedModel) newWordData.usedModel = safeAiData.usedModel;
 			const docRef = await addDoc(wordsCollectionRef, newWordData);
 
-			// ذخیره در دیتابیس جامع
-			try {
-				const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
-				const safeDocId = normalizedTermToSave.toLowerCase().replace(/\//g, '-');
-				const globalWordRef = doc(db, globalCollectionName, safeDocId);
-				__globalSetDoc(globalWordRef, buildGlobalWordPayload(normalizedTermToSave, safeAiData, {
-					createdAt: serverTimestamp(),
-					createdBy: currentUser ? currentUser.uid : 'unknown'
-				}), { merge: true }).catch(e => console.error('Failed to save global word on silent add:', e));
-			} catch(e) {
-				console.error('Failed to initiate global word save on silent add:', e);
+			// ذخیره در دیتابیس جامع (وقتی خود واژه همین الان از دیتابیس جامع خوانده شده نیازی به بازنویسی مجدد نیست)
+			if (!(options && options.fromGlobalDb)) {
+				try {
+					const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
+					const safeDocId = normalizedTermToSave.toLowerCase().replace(/\//g, '-');
+					const globalWordRef = doc(db, globalCollectionName, safeDocId);
+					__globalSetDoc(globalWordRef, buildGlobalWordPayload(normalizedTermToSave, safeAiData, {
+						createdAt: serverTimestamp(),
+						createdBy: currentUser ? currentUser.uid : 'unknown',
+						promptVersion: resolvedPromptVersion
+					}), { merge: true }).catch(e => console.error('Failed to save global word on silent add:', e));
+				} catch(e) {
+					console.error('Failed to initiate global word save on silent add:', e);
+				}
 			}
 
 			const localCreatedAt = new Date();
@@ -36729,7 +36742,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
             const combinedData = {
                 originalTerm: cleanData.analysisOf || cleanData.baseForm || term,
                 aiData: { ...cleanData, searchedTerm: term },
-                promptVersion: cleanData.promptVersion || PROMPT_VERSION,
+                promptVersion: String(cleanData.promptVersion || '').trim() || (isFreshSearch ? PROMPT_VERSION : null),
                 __openedWithTerm: String(term || '').trim()
             };
 			const termToSpeak = cleanData.analysisOf || cleanData.baseForm || term;
@@ -36804,7 +36817,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     saveTempBtn.disabled = true;
 
                     try {
-                        const saved = await saveWord(cleanData, termToSpeak);
+                        const saved = await saveWord(cleanData, termToSpeak, {
+                            promptVersion: combinedData.promptVersion,
+                            preserveSourcePromptVersion: !isFreshSearch
+                        });
                         if (saved) {
                             modal.classList.add('hidden');
                             showToast('✅ واژه با موفقیت ذخیره شد');
@@ -37280,7 +37296,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     if (saveGlobalBtn.disabled) return;
                     saveGlobalBtn.disabled = true;
                     try {
-                        const saved = await saveWord(globalWord.aiData, globalWord.originalTerm || termToSpeak || searchedTerm || '');
+                        const saved = await saveWord(globalWord.aiData, globalWord.originalTerm || termToSpeak || searchedTerm || '', {
+                            promptVersion: globalWord.promptVersion || globalWord.aiData?.promptVersion || null,
+                            preserveSourcePromptVersion: true,
+                            fromGlobalDb: true
+                        });
                         if (saved) {
                             closeStandaloneWordModal();
                             showToast('✅ واژه با موفقیت ذخیره شد');
@@ -37432,7 +37452,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     saveTempSearchCache(recentTerm, {
                         ...globalWord.aiData,
                         searchedTerm: recentTerm,
-                        promptVersion: globalWord.promptVersion || globalWord.aiData?.promptVersion || PROMPT_VERSION
+                        promptVersion: String(globalWord.promptVersion || globalWord.aiData?.promptVersion || '').trim() || null
                     });
                 } catch (e) {}
             }
@@ -37537,7 +37557,11 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     if (__pAdd) __pAdd.onclick = async () => {
                         __pAdd.disabled = true;
                         try {
-                            await saveWordSilentlyToBank(word.aiData, __term);
+                            await saveWordSilentlyToBank(word.aiData, __term, {
+                                promptVersion: word.promptVersion || word.aiData?.promptVersion || null,
+                                preserveSourcePromptVersion: true,
+                                fromGlobalDb: true
+                            });
                             try { restorePronunciationsByRefs(word.pronunciationRefs).catch(() => {}); } catch (e) {}
                             const it = comprehensiveWordsCache.find((x) => x.id === __docId || x.originalTerm === __term);
                             if (it) it.inUserBank = true;
@@ -37583,12 +37607,17 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
         }
 
         const saveWordInFlightTerms = new Set();
-        async function saveWord(data, termToSave) {
-            const __saveRes = await __saveWordCore(data, termToSave);
+        async function saveWord(data, termToSave, options = {}) {
+            const __saveRes = await __saveWordCore(data, termToSave, options);
             try { if (__saveRes !== false) __scheduleDerivedSynonymsForTerm(termToSave); } catch (e) {}
             return __saveRes;
         }
-        async function __saveWordCore(data, termToSave) {
+        async function __saveWordCore(data, termToSave, options = {}) {
+            const preserveSourceVersion = !!(options && options.preserveSourcePromptVersion);
+            const explicitSourceVersion = String(options?.promptVersion || data?.promptVersion || '').trim();
+            const resolvedPromptVersion = preserveSourceVersion
+                ? (explicitSourceVersion || null)
+                : (explicitSourceVersion || PROMPT_VERSION);
             const rawSearch = String(currentSearchTerm || data?.searchedTerm || termToSave || '').trim();
             const rawSearchIsAttested = rawSearch && (aiDataIncludesSearchTerm(data, rawSearch) || normalizeText(rawSearch) === normalizeText(termToSave));
             const safeSearchTerm = rawSearchIsAttested ? rawSearch : termToSave;
@@ -37799,12 +37828,17 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             } catch (e) {
                                 console.warn('[duplicate-word-save] post-merge gap fix failed:', e);
                             }
-                            const tempUpdatedWord = { ...existingWord, aiData: mergedAiData, promptVersion: PROMPT_VERSION };
+                            const existingPromptVer = String(existingWord.promptVersion || existingWord.aiData?.promptVersion || '').trim() || null;
+                            const mergedPromptVer = (existingPromptVer && resolvedPromptVersion)
+                                ? (comparePromptVersionsAscending(existingPromptVer, resolvedPromptVersion) >= 0 ? existingPromptVer : resolvedPromptVersion)
+                                : (resolvedPromptVersion || existingPromptVer || null);
+                            if (mergedAiData && typeof mergedAiData === 'object') mergedAiData.promptVersion = mergedPromptVer;
+                            const tempUpdatedWord = { ...existingWord, aiData: mergedAiData, promptVersion: mergedPromptVer };
                             const incomplete = isWordIncomplete(tempUpdatedWord);
                             const updateData = {
                                 aiData: mergedAiData,
                                 categories: selectedCategories,
-                                promptVersion: PROMPT_VERSION,
+                                promptVersion: mergedPromptVer,
                                 userSearchTerm: resolvedUserSearchTerm || null,
                                 needsUpdateTag: incomplete,
                                 updatedAt: serverTimestamp()
@@ -37879,6 +37913,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                         }
                     } else {
                         const now = new Date();
+                        if (data && typeof data === 'object') data.promptVersion = resolvedPromptVersion;
                         const newWordData = {
                             originalTerm: normalizedTermToSave,
                             userSearchTerm: safeSearchTerm || normalizedTermToSave,
@@ -37898,9 +37933,9 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             reverseRepetitions: 0,
                             reverseStatus: 'new',
                             status: 'new',
-                            promptVersion: PROMPT_VERSION  // Track prompt/format version
+                            promptVersion: resolvedPromptVersion  // Preserve original source prompt version (never falsely bump global imports)
                         };
-                        const tempNewWord = { aiData: data, promptVersion: PROMPT_VERSION };
+                        const tempNewWord = { aiData: data, promptVersion: resolvedPromptVersion };
                         newWordData.needsUpdateTag = isWordIncomplete(tempNewWord);
                         if (data.usedModel) newWordData.usedModel = data.usedModel;
                         if (__newModalDerivedPlan?.removedFromNew?.length) {
@@ -37917,18 +37952,21 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
 
                         const docRef = await addDoc(wordsCollectionRef, cleanNewWordData);
 
-                        // ذخیره در دیتابیس جامع
-                        try {
-                            const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
-                            const safeDocId = normalizedTermToSave.toLowerCase().replace(/\//g, '-');
-                            const globalWordRef = doc(db, globalCollectionName, safeDocId);
-                            __globalSetDoc(globalWordRef, buildGlobalWordPayload(normalizedTermToSave, data, {
-                                createdAt: serverTimestamp(),
-                                createdBy: currentUser ? currentUser.uid : 'unknown',
-                                ...(__newModalDerivedPlan?.removedFromNew?.length ? { removedDerivedTerms: [...__newModalDerivedPlan.removedFromNew] } : {})
-                            }), { merge: true }).catch(e => console.error('Failed to save global word on add:', e));
-                        } catch(e) {
-                            console.error('Failed to initiate global word save on add:', e);
+                        // ذخیره در دیتابیس جامع (اگر همین الان بدون تغییر از دیتابیس جامع خوانده شده نیازی به بازنویسی نیست)
+                        if (!(options?.fromGlobalDb && !__newModalDerivedPlan?.removedFromNew?.length)) {
+                            try {
+                                const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
+                                const safeDocId = normalizedTermToSave.toLowerCase().replace(/\//g, '-');
+                                const globalWordRef = doc(db, globalCollectionName, safeDocId);
+                                __globalSetDoc(globalWordRef, buildGlobalWordPayload(normalizedTermToSave, data, {
+                                    createdAt: serverTimestamp(),
+                                    createdBy: currentUser ? currentUser.uid : 'unknown',
+                                    promptVersion: resolvedPromptVersion,
+                                    ...(__newModalDerivedPlan?.removedFromNew?.length ? { removedDerivedTerms: [...__newModalDerivedPlan.removedFromNew] } : {})
+                                }), { merge: true }).catch(e => console.error('Failed to save global word on add:', e));
+                            } catch(e) {
+                                console.error('Failed to initiate global word save on add:', e);
+                            }
                         }
 
                         // اضافه فوری به localWordsCache برای لود سریع
@@ -63440,6 +63478,7 @@ Return a JSON object: {
                 originalTerm: term,
                 meaning: meaning,
                 partOfSpeech: partOfSpeech,
+                promptVersion: String(data.promptVersion || data.aiData?.promptVersion || '').trim() || null,
                 updatedAt: data.updatedAt || null
             };
         }
@@ -63450,11 +63489,13 @@ Return a JSON object: {
             const meaning = data.meaning || extractPersianMeaningForComp(data.aiData) || '';
             const partOfSpeech = data.partOfSpeech || data.aiData?.partOfSpeech || '';
             const hasFullAi = data.aiData && (data.aiData.nounForms || data.aiData.verbConjugations || data.aiData.examples || data.aiData.adjectiveForms);
+            const pv = String(data.promptVersion || data.aiData?.promptVersion || '').trim() || null;
             return {
                 id: data.id || buildGlobalWordDocId(term),
                 originalTerm: term,
                 meaning: meaning,
                 partOfSpeech: partOfSpeech,
+                promptVersion: pv,
                 updatedAt: data.updatedAt || null,
                 aiData: hasFullAi ? data.aiData : {
                     translation: meaning,
@@ -63546,7 +63587,9 @@ Return a JSON object: {
 
             if (compact) {
                 params.append('mask.fieldPaths', 'originalTerm');
+                params.append('mask.fieldPaths', 'promptVersion');
                 params.append('mask.fieldPaths', 'updatedAt');
+                params.append('mask.fieldPaths', 'aiData.promptVersion');
                 params.append('mask.fieldPaths', 'aiData.translation');
                 params.append('mask.fieldPaths', 'aiData.persianMeaning');
                 params.append('mask.fieldPaths', 'aiData.explanation');
@@ -63598,13 +63641,15 @@ Return a JSON object: {
             if (!item) return null;
             const curAi = item.aiData;
             const isFull = curAi && (curAi.examples || curAi.nounForms || curAi.verbConjugations || curAi.adjectiveForms || curAi.collocations);
-            if (isFull) return item;
+            const hasVersionKnown = item.promptVersion !== undefined || Boolean(curAi?.promptVersion);
+            if (isFull && hasVersionKnown) return item;
 
             const term = item.originalTerm || item.id;
             try {
                 const rec = await getGlobalWordRecord(term);
                 if (rec && rec.aiData) {
                     item.aiData = rec.aiData;
+                    item.promptVersion = String(rec.promptVersion || rec.aiData?.promptVersion || '').trim() || null;
                     if (rec.pronunciationRefs) item.pronunciationRefs = rec.pronunciationRefs;
                     return item;
                 }
@@ -63615,6 +63660,7 @@ Return a JSON object: {
                 const restDoc = await fetchGlobalWordDocByIdViaRest(globalCollectionName, item.id || buildGlobalWordDocId(term));
                 if (restDoc && restDoc.aiData) {
                     item.aiData = restDoc.aiData;
+                    item.promptVersion = String(restDoc.promptVersion || restDoc.aiData?.promptVersion || '').trim() || null;
                     if (Array.isArray(restDoc.pronunciationRefs)) item.pronunciationRefs = restDoc.pronunciationRefs;
                     return item;
                 }
@@ -63654,7 +63700,7 @@ Return a JSON object: {
                 const docId = buildGlobalWordDocId(term);
                 if (!docId || existingGlobalIds.has(docId) || seenIds.has(docId)) continue;
                 seenIds.add(docId);
-                toBackfill.push({ term, aiData: w.aiData });
+                toBackfill.push({ term, aiData: w.aiData, promptVersion: String(w.promptVersion || w.aiData?.promptVersion || '').trim() || null });
             }
 
             if (toBackfill.length === 0) return;
@@ -63666,12 +63712,13 @@ Return a JSON object: {
                 const chunk = toBackfill.slice(i, i + CHUNK_SIZE);
                 try {
                     const batch = writeBatch(db);
-                    chunk.forEach(({ term, aiData }) => {
+                    chunk.forEach(({ term, aiData, promptVersion }) => {
                         const safeDocId = buildGlobalWordDocId(term);
                         const ref = doc(db, globalCollectionName, safeDocId);
                         __globalBatchSet(batch, ref, buildGlobalWordPayload(term, aiData, {
                             createdAt: serverTimestamp(),
-                            createdBy: currentUser.uid
+                            createdBy: currentUser.uid,
+                            promptVersion
                         }), { merge: true });
                     });
                     await batch.commit();
@@ -64043,7 +64090,11 @@ Return a JSON object: {
 
             try {
                 await ensureFullGlobalWordData(item);
-                await saveWordSilentlyToBank(item.aiData, item.originalTerm || term);
+                await saveWordSilentlyToBank(item.aiData, item.originalTerm || term, {
+                    promptVersion: item.promptVersion || item.aiData?.promptVersion || null,
+                    preserveSourcePromptVersion: true,
+                    fromGlobalDb: true
+                });
                 
                 item.inUserBank = true;
                 if (window.compDbFilterMode !== 'all') {
