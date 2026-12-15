@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.26"></script>
+    <script src="api-utils-v2.js?v=15.0.27"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,7 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.26';
+        const APP_VERSION = '15.0.27';
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -59544,7 +59544,7 @@ Return a JSON object: {
                             const formStripped = stripDanishArticles(displayValue);
 
                             if (form !== wordNorm && formStripped !== wordStripped && matchesAutocompleteValue(displayValue)) {
-                                if (!inflectedMatches.some(m => m.word.id === word.id && m.matchedForm === displayValue)) {
+                                if (!inflectedMatches.some(m => m.word.id === word.id && stripDanishArticles(m.matchedForm) === formStripped)) {
                                     inflectedMatches.push({
                                         word,
                                         matchedForm: displayValue,
@@ -59555,6 +59555,41 @@ Return a JSON object: {
                                         rootWord: word.originalTerm,
                                         derivedMeaning: variant.meaning || ''
                                     });
+                                }
+                            }
+                        }
+                    }
+
+                    // Check phrasal verbs ("افعال عبارتی": verbPrepositionPatterns / resolved grammar preposition rows,
+                    // e.g. "at klare op"). These are first-class derived forms (fa-clone icon, green on exact / yellow
+                    // on partial), NOT plain collocations (orange fa-link), and must also appear when typing the base
+                    // verb without a space (e.g. "klare" -> "at klare op").
+                    if (!queryHasPersian) {
+                        const hasExplicitVerbPreps = Array.isArray(word.aiData.verbPrepositionPatterns)
+                            ? word.aiData.verbPrepositionPatterns.length > 0
+                            : !!(word.aiData.grammarNotes && String(word.aiData.grammarNotes).includes('حرف اضافه'));
+                        if (hasExplicitVerbPreps || (verbConjugations && !Array.isArray(word.aiData.verbPrepositionPatterns))) {
+                            const phrasalRows = getResolvedVerbPrepositionRows(word.aiData, word.aiData?.grammarNotes || '');
+                            for (const row of phrasalRows) {
+                                const rawPhrase = String(row?.phrase || '').trim();
+                                if (!rawPhrase) continue;
+                                const displayValue = String(normalizeLexemeSurfaceTerm(rawPhrase)).trim() || rawPhrase;
+                                const form = normalizeText(displayValue);
+                                const formStripped = stripDanishArticles(displayValue);
+                                if (!form || !formStripped) continue;
+                                if (form !== wordNorm && formStripped !== wordStripped && matchesAutocompleteValue(displayValue)) {
+                                    if (!inflectedMatches.some(m => m.word.id === word.id && stripDanishArticles(m.matchedForm) === formStripped)) {
+                                        inflectedMatches.push({
+                                            word,
+                                            matchedForm: displayValue,
+                                            displayTerm: displayValue,
+                                            openWordId: word.id,
+                                            formType: 'derivedPhrasalVerb',
+                                            autocompleteType: 'derived',
+                                            rootWord: word.originalTerm,
+                                            derivedMeaning: String(row?.meaning || '').trim()
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -60781,12 +60816,13 @@ Return a JSON object: {
                 // کپی از آیتم‌ها تا در صورت رندر چندباره (محلی سپس گلوبال) آرایه اصلی تغییر ناخواسته نکند
                 const combined = [...itemsList];
 
-                // 🐛 bugfix: اگر یک کلمه هم به‌عنوان ریشه/مشتقِ واقعی و هم به‌عنوان inflected/derived
-                // در combined حاضر شده، نسخه inflected/derived آن حذف شود.
+                // 🐛 bugfix: اگر یک کلمه هم به‌عنوان ریشه/مدخلِ اصلی (exact/bank/translation) و هم به‌عنوان
+                // inflected/derived در combined حاضر شده، نسخه inflected/derived آن حذف شود — اما collocation
+                // هرگز نباید مشتق‌های واقعی (مثل فعل انعکاسی «at klare sig» یا فعل عبارتی «at klare op») را حذف کند.
                 {
                     const nonInflectedKeys = new Set();
                     combined.forEach(c => {
-                        if (c && c.type !== 'inflected' && c.type !== 'derived' && c.wordId) {
+                        if (c && c.type !== 'inflected' && c.type !== 'derived' && c.type !== 'collocation' && c.wordId) {
                             nonInflectedKeys.add(c.wordId + '|' + stripDanishArticles(c.term || ''));
                         }
                     });
@@ -60795,6 +60831,27 @@ Return a JSON object: {
                         if (c && (c.type === 'inflected' || c.type === 'derived') && c.wordId) {
                             const key = c.wordId + '|' + stripDanishArticles(c.term || '');
                             if (nonInflectedKeys.has(key)) combined.splice(__i, 1);
+                        }
+                    }
+                    // برعکس: اگر عبارتی هم به‌عنوان مشتقِ واقعی (فعل انعکاسی/دوطرفه/افعال عبارتی با آیکن مربع)
+                    // و هم در عبارات رایج (collocation با آیکن حلقه) آمده، فقط نسخه مشتق بماند تا آیکن مربع
+                    // نمایش داده شود و پیشنهاد تکراری با آیکن حلقه حذف گردد.
+                    if (!queryHasPersian) {
+                        const derivedTermKeys = new Set();
+                        combined.forEach(c => {
+                            if (c && c.type === 'derived') {
+                                const dk = stripDanishArticles(c.term || '');
+                                if (dk) derivedTermKeys.add(dk);
+                            }
+                        });
+                        if (derivedTermKeys.size > 0) {
+                            for (let __i = combined.length - 1; __i >= 0; __i--) {
+                                const c = combined[__i];
+                                if (c && c.type === 'collocation') {
+                                    const ck = stripDanishArticles(c.term || '');
+                                    if (ck && derivedTermKeys.has(ck)) combined.splice(__i, 1);
+                                }
+                            }
                         }
                     }
                 }
@@ -61266,6 +61323,15 @@ Return a JSON object: {
                                                 if (vDisp && matchesAutocompleteValue(vDisp)) {
                                                     pushCandidate(vDisp, { matchedForm: vDisp, isInflected: false, skipDisplayMatch: true });
                                                 }
+                                            }
+                                        }
+                                        const globalPhrasalRows = getResolvedVerbPrepositionRows(ai, ai.grammarNotes || '');
+                                        for (const row of globalPhrasalRows) {
+                                            const rawPhrase = String(row?.phrase || '').trim();
+                                            if (!rawPhrase) continue;
+                                            const pDisp = String(normalizeLexemeSurfaceTerm(rawPhrase)).trim() || rawPhrase;
+                                            if (pDisp && matchesAutocompleteValue(pDisp)) {
+                                                pushCandidate(pDisp, { matchedForm: pDisp, isInflected: false, skipDisplayMatch: true });
                                             }
                                         }
                                     }
