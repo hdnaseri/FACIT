@@ -32,7 +32,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Righteous&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=6.5.1">
     <script src="vendor/chartjs/chart.umd.min.js?v=4.4.1"></script>
-    <script src="api-utils-v2.js?v=15.0.28"></script>
+    <script src="api-utils-v2.js?v=15.0.29"></script>
     <script src="vendor/firebase-bundle.js"></script>
 
     <style>
@@ -3648,7 +3648,16 @@
     </script>
     <script type="module">
         window.__facitModuleLoaded = true;
-        const APP_VERSION = '15.0.28';
+        const APP_VERSION = '15.0.29';
+        const GLOBAL_ADMIN_EMAIL = 'hdnaseri@gmail.com';
+        function isGlobalAdminUser() {
+            try {
+                const email = String(currentUser?.email || auth?.currentUser?.email || '').trim().toLowerCase();
+                return email === GLOBAL_ADMIN_EMAIL;
+            } catch (e) {
+                return false;
+            }
+        }
         const APP_BOOT_TIME_MS = Date.now();
         try {
             const __prevAppVer = localStorage.getItem('facit_app_last_version');
@@ -14528,6 +14537,7 @@ Conversation History:
         }
         // حذفِ نسخه‌ی اسکلتیِ جامع (فقط اگر همان مدخلِ دقیق واقعاً اسکلتی باشد؛ مدخلِ کامل هرگز حذف نمی‌شود)
         async function __deleteGlobalStubIfAny(term) {
+            if (!isGlobalAdminUser()) return false;
             try {
                 const t = String(term || '').trim();
                 if (!t) return false;
@@ -14551,6 +14561,7 @@ Conversation History:
         // لیستِ «غایب در بانک شما» را خودش تازه می‌کند (نیازی به بازبودنِ مدالِ بانک جامع نیست) و بدونِ confirm/toast
         // جدا کار می‌کند، چون در ضمنِ عملیاتِ بزرگ‌تر با همان تأییدِ اولیه اجرا می‌شود.
         async function cleanupGlobalStubEntries() {
+            if (!isGlobalAdminUser()) return { found: 0, removed: 0 };
             try {
                 if (typeof loadComprehensiveDatabaseWords === 'function') {
                     await loadComprehensiveDatabaseWords(true);
@@ -20088,6 +20099,195 @@ Conversation History:
             }
         }
 
+        let __globalDeletionSyncInFlight = false;
+
+        async function recordGlobalWordDeletion({ originalTerm = '', aiData = null, searchedTerm = '', docId = '' } = {}) {
+            if (!isGlobalAdminUser()) return false;
+            try {
+                const primaryTerm = String(
+                    originalTerm ||
+                    aiData?.originalTerm ||
+                    aiData?.analysisOf ||
+                    aiData?.baseForm ||
+                    searchedTerm ||
+                    docId ||
+                    ''
+                ).trim();
+                if (!primaryTerm) return false;
+
+                const candidateTerms = collectWordTermCandidates(
+                    primaryTerm,
+                    originalTerm,
+                    searchedTerm,
+                    aiData?.originalTerm,
+                    aiData?.analysisOf,
+                    aiData?.baseForm
+                ).slice(0, 20);
+
+                const delColName = `global_deletions_${learningLanguage.toLowerCase()}`;
+                const targetDocId = buildGlobalWordDocId(primaryTerm) || String(docId || '').trim().toLowerCase().replace(/\//g, '-');
+                if (!targetDocId) return false;
+
+                const payload = {
+                    originalTerm: primaryTerm,
+                    normalizedTerm: normalizeText(primaryTerm),
+                    strippedTerm: stripDanishArticles(primaryTerm),
+                    partOfSpeech: String(aiData?.partOfSpeech || '').trim() || null,
+                    candidateTerms,
+                    deletedAt: serverTimestamp(),
+                    deletedAtMs: Date.now(),
+                    deletedBy: currentUser?.uid || null
+                };
+                await setDoc(doc(db, delColName, targetDocId), payload);
+                return true;
+            } catch (e) {
+                console.warn('[GlobalDeletion] Failed to record global deletion:', e?.message || e);
+                return false;
+            }
+        }
+
+        function __doesLocalWordMatchGlobalDeletion(word, del) {
+            if (!word || !del) return false;
+            const delMs = __extractDocTimestampMs({ updatedAt: del.deletedAt }) || Number(del.deletedAtMs) || 0;
+            // قفل محافظ تاریخ: اگر کاربر بعد از تاریخ حذفِ جامع نسخه تازه‌ای از همین کلمه ساخته باشد، هرگز پاک نشود
+            const wordCreatedMs = __extractDocTimestampMs({ createdAt: word.createdAt }) || __extractDocTimestampMs({ updatedAt: word.updatedAt });
+            if (delMs > 0 && wordCreatedMs > 0 && wordCreatedMs > delMs) {
+                return false;
+            }
+
+            const extractMarker = (s) => {
+                const m = String(s || '').trim().match(/^(at|en|et|to|a|an)\s+/i);
+                return m ? m[1].toLowerCase() : '';
+            };
+            const posFamily = (p) => {
+                const s = String(p || '').trim();
+                if (!s) return '';
+                if (s === 'عبارت فعلی' || s === 'فعل عبارتی' || s === 'فعل') return 'verb';
+                if (s.includes('اسم')) return 'noun';
+                if (s.includes('صفت')) return 'adj';
+                if (s.includes('قید')) return 'adv';
+                if (s === 'عبارت') return 'phrase';
+                return s;
+            };
+
+            const wordPos = posFamily(word.aiData?.partOfSpeech);
+            const delPos = posFamily(del.partOfSpeech);
+            if (wordPos && delPos && wordPos !== delPos) return false;
+
+            const wordTerms = [
+                word.originalTerm,
+                word.aiData?.analysisOf,
+                word.aiData?.baseForm
+            ].map(s => String(s || '').trim()).filter(Boolean);
+
+            const delRawTerms = [
+                del.originalTerm,
+                ...(Array.isArray(del.candidateTerms) ? del.candidateTerms : [])
+            ].map(s => String(s || '').trim()).filter(Boolean);
+
+            const delExactNorms = new Set(delRawTerms.map(s => normalizeText(s)).filter(Boolean));
+            if (del.normalizedTerm) delExactNorms.add(normalizeText(del.normalizedTerm));
+
+            // ۱. تطابق دقیق سرواژه با حفظ نشانه‌های دستوری (at / en / et)
+            for (const wt of wordTerms) {
+                const wn = normalizeText(wt);
+                if (wn && delExactNorms.has(wn)) return true;
+            }
+
+            // ۲. تطابق بدون پیشوند فقط وقتی نشانه‌ها و نقش دستوری متعارض نباشند (محافظ هموگراف‌ها مثل at få vs få)
+            const delMarker = extractMarker(del.originalTerm || '');
+            const delStripped = stripDanishArticles(del.strippedTerm || del.originalTerm || '');
+            if (!delStripped) return false;
+
+            for (const wt of wordTerms) {
+                const wStripped = stripDanishArticles(wt);
+                if (!wStripped || wStripped !== delStripped) continue;
+                const wMarker = extractMarker(wt);
+                if (delMarker && wMarker && delMarker !== wMarker) continue;
+                if ((delMarker && !wMarker) || (!delMarker && wMarker)) {
+                    if (!wordPos || !delPos || wordPos !== delPos) continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        async function syncGlobalWordDeletionsForCurrentUser(sessionAtStart) {
+            if (__globalDeletionSyncInFlight) return 0;
+            if (!currentUser || !wordsCollectionRef) return 0;
+            if (typeof sessionAtStart === 'number' && __authSessionSeq !== sessionAtStart) return 0;
+            __globalDeletionSyncInFlight = true;
+            try {
+                const delColName = `global_deletions_${learningLanguage.toLowerCase()}`;
+                const metaKey = getLocalCacheKey('facit_global_del_sync_v1');
+                const cached = await withIdbTimeout(idbGetMeta(metaKey), 2500, null);
+                const lastSyncMs = (cached && Number(cached.lastSyncMs) > 0) ? Number(cached.lastSyncMs) : 0;
+
+                // کاربر تازه با بانک خالی نیازی به خواندن تاریخچه حذف‌ها ندارد
+                if (!Array.isArray(localWordsCache) || localWordsCache.length === 0) {
+                    if (lastSyncMs === 0) {
+                        idbSetMeta(metaKey, { lastSyncMs: Date.now() - 5000 }).catch(() => {});
+                    }
+                    return 0;
+                }
+
+                const delColRef = collection(db, delColName);
+                const q = lastSyncMs > 0
+                    ? query(delColRef, where('deletedAt', '>', new Date(lastSyncMs)))
+                    : delColRef;
+                const snap = await withIdbTimeout(getDocs(q), 6000, null);
+                if (!snap) return 0;
+                if (typeof sessionAtStart === 'number' && (__authSessionSeq !== sessionAtStart || !currentUser)) return 0;
+
+                if (snap.empty) {
+                    if (lastSyncMs === 0) {
+                        idbSetMeta(metaKey, { lastSyncMs: Date.now() - 60000 }).catch(() => {});
+                    }
+                    return 0;
+                }
+
+                let maxDeletedAtMs = lastSyncMs;
+                const wordsToRemove = new Map();
+                for (const docSnap of snap.docs) {
+                    const del = docSnap.data() || {};
+                    const delMs = __extractDocTimestampMs({ updatedAt: del.deletedAt }) || Number(del.deletedAtMs) || 0;
+                    if (delMs > maxDeletedAtMs) maxDeletedAtMs = delMs;
+
+                    for (const w of localWordsCache) {
+                        if (!w || !w.id || wordsToRemove.has(w.id)) continue;
+                        if (__doesLocalWordMatchGlobalDeletion(w, del)) {
+                            wordsToRemove.set(w.id, w);
+                        }
+                    }
+                }
+
+                let removedCount = 0;
+                for (const [, word] of wordsToRemove) {
+                    if (typeof sessionAtStart === 'number' && (__authSessionSeq !== sessionAtStart || !currentUser)) break;
+                    try {
+                        await completelyRemoveWord(word.id, word.originalTerm, word.aiData?.analysisOf);
+                        clearWordSearchArtifacts(word.originalTerm, word.aiData?.analysisOf, word.aiData?.baseForm);
+                        removedCount++;
+                    } catch (e) {}
+                }
+
+                const nextSyncMs = maxDeletedAtMs > 0 ? maxDeletedAtMs : Date.now();
+                idbSetMeta(metaKey, { lastSyncMs: nextSyncMs }).catch(() => {});
+
+                if (removedCount > 0) {
+                    console.log(`[GlobalDeletionSync] Synced ${removedCount} globally-deleted word(s) from personal bank`);
+                    try { scheduleRenderRecentSearches(50); } catch (e) {}
+                    try { scheduleUpdateAllUI(120); } catch (e) {}
+                }
+                return removedCount;
+            } catch (e) {
+                console.warn('[GlobalDeletionSync] Skipped (offline/rules?):', e?.message || e);
+                return 0;
+            } finally {
+                __globalDeletionSyncInFlight = false;
+            }
+        }
+
         // بهینه‌سازی مهم: listener با limit برای دیتاست بزرگ (10k+ کلمه)
         async function setupRealtimeListener() {
             try { if (wordsUnsubscribe) wordsUnsubscribe(); } catch (e) {}
@@ -20313,6 +20513,11 @@ Conversation History:
                 } catch (e) {
                     // sync fail شد (آفلاین?) — IDB cache کافیه، بدون crash ادامه بده
                     try { if (localStorage.getItem('facit_debug_dashboard') === '1') console.warn('[DeltaSync] Initial sync failed (offline?):', e && e.message); } catch (_) {}
+                }
+
+                // ── گام ۲.۵: همگام‌سازی حذف‌های جامع ادمین با بانک شخصی کاربر ──
+                if (__authSessionSeq === sessionAtStart && currentUser) {
+                    syncGlobalWordDeletionsForCurrentUser(sessionAtStart).catch(() => {});
                 }
 
                 // ── گام ۳: listener سبک‌وزن فقط برای تغییرات آینده ──────────
@@ -22259,6 +22464,7 @@ Conversation History:
         }
 
         async function deleteWordEverywhere({ wordId = '', originalTerm = '', analysisOf = '', baseForm = '', searchedTerm = '', aiData = null } = {}) {
+            if (!isGlobalAdminUser()) return { localDeleted: 0, globalDeleted: 0 };
             const mergedAiData = (aiData && typeof aiData === 'object') ? aiData : {};
             const candidateTerms = collectWordTermCandidates(
                 originalTerm,
@@ -22294,6 +22500,11 @@ Conversation History:
             const localDeleted = await completelyRemoveWord(localWord?.id || wordId, resolvedOriginalTerm, resolvedAnalysisOf);
             clearWordSearchArtifacts(...candidateTerms);
             const globalDeleted = await deleteWordFromGlobalDatabase({
+                originalTerm: resolvedOriginalTerm,
+                searchedTerm,
+                aiData: { ...(localWord?.aiData || {}), ...mergedAiData }
+            });
+            await recordGlobalWordDeletion({
                 originalTerm: resolvedOriginalTerm,
                 searchedTerm,
                 aiData: { ...(localWord?.aiData || {}), ...mergedAiData }
@@ -36740,11 +36951,13 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     return rawData;
                 }
                 console.warn(`[globalWordLookup] Ignoring mismatched global doc for term "${term}" (docId="${globalWordRef.id}") — stored content does not match the term.`);
-                try {
-                    const __r3 = await pronCaptureGlobalDocRefs(globalWordRef);
-                    await deleteDoc(globalWordRef);
-                    pronCleanupAfterGlobalDelete(globalWordRef.parent, [{ id: globalWordRef.id, refs: __r3 }]);
-                } catch (e) {}
+                if (isGlobalAdminUser()) {
+                    try {
+                        const __r3 = await pronCaptureGlobalDocRefs(globalWordRef);
+                        await deleteDoc(globalWordRef);
+                        pronCleanupAfterGlobalDelete(globalWordRef.parent, [{ id: globalWordRef.id, refs: __r3 }]);
+                    } catch (e) {}
+                }
                 try { globalWordRecordCache.clear(); } catch (e) {}
                 return null;
             } catch (e) {
@@ -36804,6 +37017,10 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
         }
 
         async function deleteMatchingGlobalWordRecords(terms = []) {
+            if (!isGlobalAdminUser()) {
+                try { globalWordRecordCache.clear(); } catch (e) {}
+                return 0;
+            }
             const refs = await collectMatchingGlobalWordRefs(terms);
             if (refs.length === 0) {
                 try { globalWordRecordCache.clear(); } catch (e) {}
@@ -37047,9 +37264,12 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                 };
             }
 
+            const __canGlobalDelete = isGlobalAdminUser();
             modalActions.innerHTML = `
                 <button id="modal-save-global-btn" class="bg-blue-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-blue-600 flex-1">ذخیره</button>
-                <button id="modal-delete-global-btn" class="bg-red-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-red-600 flex-1">حذف جامع</button>
+                ${__canGlobalDelete
+                    ? `<button id="modal-delete-global-btn" class="bg-red-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-red-600 flex-1">حذف جامع</button>`
+                    : `<button id="modal-delete-global-btn" type="button" disabled aria-disabled="true" tabindex="-1" class="bg-gray-300 dark:bg-gray-600 text-gray-500 dark:text-gray-400 p-2 px-4 rounded-lg font-bold flex-1 opacity-70 cursor-default select-none pointer-events-none">حذف جامع</button>`}
                 <button id="modal-close-global-btn" class="bg-gray-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-gray-600 flex-1">بستن</button>
             `;
 
@@ -37074,41 +37294,44 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     }
                 };
             }
-            document.getElementById('modal-delete-global-btn').onclick = async () => {
-                const confirmed = await showConfirmationModal(
-                    'با این کار واژه از بانک شما و بانک جامع واژگان حذف می‌شود. ادامه می‌دهید؟',
-                    null,
-                    { title: 'حذف کامل واژه', confirmText: 'حذف کامل', confirmColor: 'red' }
-                );
-                if (!confirmed) return;
+            const deleteGlobalBtn = document.getElementById('modal-delete-global-btn');
+            if (__canGlobalDelete && deleteGlobalBtn) {
+                deleteGlobalBtn.onclick = async () => {
+                    const confirmed = await showConfirmationModal(
+                        'با این کار واژه از بانک شما و بانک جامع واژگان حذف می‌شود. ادامه می‌دهید؟',
+                        null,
+                        { title: 'حذف کامل واژه', confirmText: 'حذف کامل', confirmColor: 'red' }
+                    );
+                    if (!confirmed) return;
 
-                try {
-                    const deleteResult = await deleteWordEverywhere({
-                        originalTerm: globalWord.originalTerm,
-                        analysisOf: globalWord.aiData?.analysisOf,
-                        baseForm: globalWord.aiData?.baseForm,
-                        searchedTerm: searchedTerm || termToSpeak || globalWord.originalTerm,
-                        aiData: globalWord.aiData
-                    });
-
-                    closeStandaloneWordModal();
                     try {
-                        if (document.getElementById('search-tab')?.classList.contains('active')) {
-                            resetSearchView();
-                            refreshRecentSearchesUI();
-                        }
-                    } catch (e) {}
+                        const deleteResult = await deleteWordEverywhere({
+                            originalTerm: globalWord.originalTerm,
+                            analysisOf: globalWord.aiData?.analysisOf,
+                            baseForm: globalWord.aiData?.baseForm,
+                            searchedTerm: searchedTerm || termToSpeak || globalWord.originalTerm,
+                            aiData: globalWord.aiData
+                        });
 
-                    if ((deleteResult.localDeleted || 0) > 0 || (deleteResult.globalDeleted || 0) > 0) {
-                        showToast('✅ واژه از بانک شما و بانک جامع واژگان حذف شد');
-                    } else {
-                        showToast('⚠️ رکوردی برای حذف پیدا نشد');
+                        closeStandaloneWordModal();
+                        try {
+                            if (document.getElementById('search-tab')?.classList.contains('active')) {
+                                resetSearchView();
+                                refreshRecentSearchesUI();
+                            }
+                        } catch (e) {}
+
+                        if ((deleteResult.localDeleted || 0) > 0 || (deleteResult.globalDeleted || 0) > 0) {
+                            showToast('✅ واژه از بانک شما و بانک جامع واژگان حذف شد');
+                        } else {
+                            showToast('⚠️ رکوردی برای حذف پیدا نشد');
+                        }
+                    } catch (error) {
+                        console.error('Failed to delete word from user/global databases:', error);
+                        showToast('❌ خطا در حذف کامل واژه');
                     }
-                } catch (error) {
-                    console.error('Failed to delete word from user/global databases:', error);
-                    showToast('❌ خطا در حذف کامل واژه');
-                }
-            };
+                };
+            }
             document.getElementById('modal-close-global-btn').onclick = () => {
                 closeStandaloneWordModal();
             };
@@ -37297,9 +37520,12 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                     // 🌐 پیش‌نمایشِ مدخلِ بانک جامع: افزودن به بانکِ من / حذف از بانک جامع / بستن
                     // (قبلاً دکمه‌ی «حذف» اینجا روی بانکِ کاربر کار می‌کرد: برای یک مدخلِ جامع فقط یک سنگ‌قبرِ بی‌معنی در بانکِ کاربر
                     // می‌ساخت و مدخلِ جامع هرگز پاک نمی‌شد.)
+                    const __canPreviewGlobalDelete = isGlobalAdminUser();
                     modalActions.innerHTML = `
                         <button id="modal-preview-add-btn" class="bg-blue-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-blue-600 flex-1">ذخیره</button>
-                        <button id="modal-preview-delete-global-btn" class="bg-red-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-red-600 flex-1">حذف جامع</button>
+                        ${__canPreviewGlobalDelete
+                            ? `<button id="modal-preview-delete-global-btn" class="bg-red-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-red-600 flex-1">حذف جامع</button>`
+                            : `<button id="modal-preview-delete-global-btn" type="button" disabled aria-disabled="true" tabindex="-1" class="bg-gray-300 dark:bg-gray-600 text-gray-500 dark:text-gray-400 p-2 px-4 rounded-lg font-bold flex-1 opacity-70 cursor-default select-none pointer-events-none">حذف جامع</button>`}
                         <button id="modal-close-details-btn" class="bg-gray-500 text-white p-2 px-4 rounded-lg font-bold hover:bg-gray-600 flex-1">بستن</button>
                     `;
                     const __pClose = document.getElementById('modal-close-details-btn');
@@ -37324,7 +37550,7 @@ Answer with ONLY a JSON object: {"valid": true} if this is a genuine, common pre
                             showToast('❌ افزودن به بانک انجام نشد', 'error');
                         }
                     };
-                    if (__pDel) __pDel.onclick = async () => {
+                    if (__canPreviewGlobalDelete && __pDel) __pDel.onclick = async () => {
                         const dummy = { disabled: false, innerHTML: '', closest: () => null, dataset: {} };
                         await handleDeleteSingleWordFromCompDb(dummy, __docId, __term);
                         const stillThere = comprehensiveWordsCache.some((x) => x.id === __docId);
@@ -63755,6 +63981,7 @@ Return a JSON object: {
                                 <i class="fa fa-plus-circle"></i>
                             </button>
                         `}
+                        ${isGlobalAdminUser() ? `
                         <button type="button" 
                                 class="delete-from-comp-db-btn text-gray-400 hover:text-red-500 dark:text-gray-500 dark:hover:text-red-400 text-lg transition-colors cursor-pointer flex items-center justify-center p-1" 
                                 title="حذف از بانک جامع واژگان"
@@ -63762,6 +63989,15 @@ Return a JSON object: {
                                 data-term="${escapeHtml(term)}">
                             <i class="fa fa-trash"></i>
                         </button>
+                        ` : `
+                        <button type="button" 
+                                disabled 
+                                aria-disabled="true" 
+                                tabindex="-1"
+                                class="text-gray-300 dark:text-gray-600 text-lg opacity-60 cursor-default select-none pointer-events-none flex items-center justify-center p-1">
+                            <i class="fa fa-trash"></i>
+                        </button>
+                        `}
                     </div>
                 </div>`;
             }).join('');
@@ -63844,6 +64080,7 @@ Return a JSON object: {
         }
 
         async function handleDeleteSingleWordFromCompDb(buttonEl, docId, term) {
+            if (!isGlobalAdminUser()) return;
             const confirmed = await showConfirmationModal(
                 `آیا از حذف کلمه «${term}» از بانک جامع واژگان مطمئن هستید؟`
             );
@@ -63852,14 +64089,49 @@ Return a JSON object: {
             buttonEl.disabled = true;
 
             try {
+                const cachedCompItem = comprehensiveWordsCache.find(x => x.id === docId || x.originalTerm === term) || null;
                 const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
                 const docRef = doc(db, globalCollectionName, docId);
+                let deletedAiData = cachedCompItem?.aiData || null;
+                if (!deletedAiData) {
+                    try {
+                        const existingSnap = await getDoc(docRef);
+                        if (existingSnap.exists()) deletedAiData = existingSnap.data()?.aiData || null;
+                    } catch (e) {}
+                }
                 const __r5 = await pronCaptureGlobalDocRefs(docRef);
                 await deleteDoc(docRef);
                 try { pronCleanupAfterGlobalDelete(docRef.parent, [{ id: docRef.id, refs: __r5 }]); } catch (e) {}
 
                 try { globalWordRecordCache.delete(`${getLanguageCode(learningLanguage)}::${normalizeText(term)}`); } catch(e) {}
                 await purgeGlobalWordRecord([term]);
+
+                // حذف همان واژه از بانک شخصی ادمین (با گارد هموگراف) و ثبت در دفترچه حذف‌های جامع برای سینک بقیه کاربران
+                const delPayloadForLocal = {
+                    originalTerm: cachedCompItem?.originalTerm || term,
+                    normalizedTerm: normalizeText(cachedCompItem?.originalTerm || term),
+                    strippedTerm: stripDanishArticles(cachedCompItem?.originalTerm || term),
+                    partOfSpeech: String(deletedAiData?.partOfSpeech || '').trim() || null,
+                    candidateTerms: collectWordTermCandidates(
+                        cachedCompItem?.originalTerm || term,
+                        deletedAiData?.analysisOf,
+                        deletedAiData?.baseForm
+                    ),
+                    deletedAtMs: Date.now() + 60000
+                };
+                try {
+                    const localMatches = (localWordsCache || []).filter(w => w && w.id && __doesLocalWordMatchGlobalDeletion(w, delPayloadForLocal));
+                    for (const lm of localMatches) {
+                        await completelyRemoveWord(lm.id, lm.originalTerm, lm.aiData?.analysisOf);
+                    }
+                    clearWordSearchArtifacts(term, deletedAiData?.analysisOf, deletedAiData?.baseForm);
+                } catch (e) {}
+                await recordGlobalWordDeletion({
+                    originalTerm: cachedCompItem?.originalTerm || term,
+                    aiData: deletedAiData,
+                    searchedTerm: term,
+                    docId
+                });
 
                 comprehensiveWordsCache = comprehensiveWordsCache.filter(x => x.id !== docId && x.originalTerm !== term);
                 missingComprehensiveWords = missingComprehensiveWords.filter(x => x.id !== docId && x.originalTerm !== term);
@@ -63895,67 +64167,12 @@ Return a JSON object: {
             }
         }
 
-        async function handleDeleteAllComprehensiveData() {
-            const confirmed = await showConfirmationModal(
-                "آیا مطمئن هستید که می‌خواهید تمامی داده‌ها را از بانک جامع واژگان پاک کنید؟ این عمل کلیه کلمات ذخیره‌شده را به صورت کامل حذف می‌کند و قابل بازگشت نیست."
-            );
-            if (!confirmed) return;
-
-            const loader = document.getElementById('comprehensive-db-loader');
-            if (loader) loader.classList.remove('hidden');
-
-            try {
-                const globalCollectionName = `global_words_${learningLanguage.toLowerCase()}`;
-                const q = query(collection(db, globalCollectionName));
-                const snapshot = await getDocs(q);
-
-                let batch = writeBatch(db);
-                let count = 0;
-
-                for (const docSnap of snapshot.docs) {
-                    batch.delete(docSnap.ref);
-                    count++;
-                    if (count % 400 === 0) {
-                        await batch.commit();
-                        batch = writeBatch(db);
-                    }
-                }
-
-                if (count % 400 !== 0 && count > 0) {
-                    await batch.commit();
-                }
-                // با حذفِ کلِ بانک جامع، همه‌ی صداهای همین زبان هم از فایربیس پاک می‌شود
-                try { await pronPurgeAllCloudSounds(langCodeMap[learningLanguage] || 'da-DK'); } catch (e) {}
-
-                try { globalWordRecordCache.clear(); } catch(e) {}
-                comprehensiveWordsCache = [];
-                missingComprehensiveWords = [];
-                comprehensiveDbTotalCountCached = 0;
-                __compDbLastFetchTime = 0;
-                try { localStorage.removeItem(`cachedCompDbCount_${getLanguageCode(learningLanguage)}`); } catch (e) {}
-                try { updateComprehensiveDbTotalCountBadge(); } catch (e) {}
-                saveCompWordsToIDB(getLanguageCode(learningLanguage), []).catch(() => {});
-
-                showToast(`✅ بانک جامع واژگان با موفقیت پاکسازی شد (${count} رکورد حذف گردید).`, 'success');
-                await loadComprehensiveDatabaseWords();
-            } catch (err) {
-                console.error("Error purging comprehensive database:", err);
-                // در شکست میانی batch، کش را نامعتبر کن تا وضعیت واقعی سرور دوباره لود شود
-                __compDbLastFetchTime = 0;
-                comprehensiveWordsCache = [];
-                showToast(`❌ خطا در پاکسازی بانک جامع واژگان: ${err?.message || err}`, 'error');
-            } finally {
-                if (loader) loader.classList.add('hidden');
-            }
-        }
-
         // Event listeners for Comprehensive DB View (Full page view)
         const openCompDbBtn = document.getElementById('open-comprehensive-db-btn');
         const compDbModal = document.getElementById('comprehensive-db-modal');
         const closeCompDbModalBtn = document.getElementById('close-comprehensive-db-modal-btn');
         const compTitleEl = document.getElementById('comprehensive-db-title');
         const compSearchInput = document.getElementById('comprehensive-search-input');
-        const deleteAllCompDbBtn = document.getElementById('delete-all-comprehensive-db-btn');
         const compWordListContainer = document.getElementById('comprehensive-db-word-list');
 
         function updateBottomNavHeightVar() {
@@ -64003,10 +64220,6 @@ Return a JSON object: {
             compSearchDebounceTimer = setTimeout(() => {
                 renderComprehensiveWordList(value);
             }, 150);
-        });
-
-        deleteAllCompDbBtn?.addEventListener('click', () => {
-            handleDeleteAllComprehensiveData();
         });
 
         compWordListContainer?.addEventListener('click', e => {

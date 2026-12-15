@@ -8,6 +8,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() == 'hdnaseri@gmail.com';
+    }
+
     // کلیدهای Gemini: فقط خواندنی برای اعضای احرازهویت‌شده (نوشتن از سمت کلاینت کاملاً مسدود)
     match /config/api_keys {
       allow read: if isSignedIn();
@@ -33,11 +39,23 @@ service cloud.firestore {
     }
 
     // بانک جامع واژگان و کش مشترک تلفظ‌های صوتی
+    // خواندن و افزودن/بروزرسانی برای همه اعضا مجاز است؛ حذف فقط برای ادمین
     match /global_words_danish/{docId} {
-      allow read, write: if isSignedIn();
+      allow read, create, update: if isSignedIn();
+      allow delete: if isAdmin();
     }
     match /global_words_english/{docId} {
-      allow read, write: if isSignedIn();
+      allow read, create, update: if isSignedIn();
+      allow delete: if isAdmin();
+    }
+    // دفترچه دائمی حذف‌های جامع: همه اعضا می‌خوانند تا بانک شخصی خود را سینک کنند؛ نوشتن فقط برای ادمین
+    match /global_deletions_danish/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    match /global_deletions_english/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
     }
     match /pronunciationPacksShared/{docId} {
       allow read, write: if isSignedIn();
